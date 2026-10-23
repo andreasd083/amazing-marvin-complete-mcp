@@ -432,7 +432,10 @@ Everything below was verified against the live API (2026-08-19 through
   `custom` rule correctly only as an RRULE string, so the tools accept only
   RRULE (rules in words like "every other friday" are refused).
 - Deleting one occurrence the way the app's *Just this one* does adds its
-  ISO date to the recurring task's `deletedDates`.
+  ISO date to the recurring task's `deletedDates`. If the recurring task is
+  already deleted, `delete_task` writes no `deletedDates` and deletes only
+  the occurrence, with either scope (`recurring_task_missing` in the
+  response; since 1.8.1).
 - With *Only on weekdays*, a month day on a weekend moves to Friday.
 - Occurrences inherit labels, priority, size, note, sections, subtasks (id
   `<day>_<subid>`) and `dueIn` → `dueDate`.

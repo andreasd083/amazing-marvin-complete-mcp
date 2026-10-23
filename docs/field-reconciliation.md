@@ -286,7 +286,7 @@ The app's public What's New ends at 1.67.1; no newer app version was known
 | `limitToWeekdays` | supported | `only_weekdays`, only for the types the dialog offers it on. A month day on a weekend moves to Friday (documented for monthly/repeat month; read); `every_x_days` then counts in weekdays (derived from one series; undocumented). The occurrence clean-up in `update_recurring_task` only lists, never deletes |
 | `dueIn`, `repeatStart`, `endDate`, `dailySection`, `bonusSection` | supported | `hard_deadline_days`, `starts_on`, `ends_on`, `daily_section`, `bonus_section` (read) |
 | `labelIds`, `isStarred`, `taskSize`, `note`, `subtasks` | supported | properties of the recurring task; inheritance to occurrences created via the API read (also `dailySection`, `bonusSection`, and `dueIn` → `dueDate`) |
-| `deletedDates` | written | ISO dates; deleting one occurrence adds its day here, as the app's *Just this one* does (read). The clean-up in `update_recurring_task` does not write it (read) |
+| `deletedDates` | written | ISO dates; deleting one occurrence adds its day here, as the app's *Just this one* does (read). Not written when the recurring task is already deleted: `delete_task` then deletes only the occurrence (1.8.1, read 2026-10-22). The clean-up in `update_recurring_task` does not write it (read) |
 | `parentId` | supported | moving it; the next occurrence lands in the new place (read) |
 
 ### Occurrences

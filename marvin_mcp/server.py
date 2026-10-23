@@ -1220,7 +1220,8 @@ async def delete_task(
     task follows the app's two choices: 'this' adds the occurrence's day to
     the recurring task's deletedDates and deletes the occurrence; 'all'
     deletes all open occurrences and then the recurring task, completed
-    occurrences are kept. If a step fails the response says which were
+    occurrences are kept. If the recurring task is already deleted, only
+    the occurrence is deleted. If a step fails the response says which were
     done. THE APP'S VIEW: an open client does not render the deletion —
     reload the client (F5, restart of the desktop app) before the row is
     touched; a write from the app on the stale row recreates the document.
@@ -1257,8 +1258,16 @@ async def delete_task(
             return {"error": "Habit recurrences are not deleted here; remove the habit in the app."}
         out: dict[str, Any] = {}
         gen_id = item_id if is_gen else doc.get("recurringTaskId")
+        gen = doc if is_gen else {}
+        if gen_id and not is_gen:
+            gen = await read_doc(c, gen_id, "read the recurring task")
+            if gen.get("db") != "RecurringTasks":
+                # The recurring task is deleted: /doc answers 200 with {"error": "not_found",
+                # "reason": "deleted"}, and /doc/update on it gives 500. Only the occurrence
+                # is deleted.
+                out["recurring_task_missing"] = gen_id
+                gen_id = None
         if gen_id and scope == "all":
-            gen = doc if is_gen else await read_doc(c, gen_id, "read the recurring task")
             occ = await c.step("read the occurrences", lambda: rct._occurrences({**gen, "_id": gen_id}))
             targets = {o.get("_id"): o for o in occ if not o.get("done")}
             if not is_gen and not doc.get("done"):
@@ -1278,7 +1287,6 @@ async def delete_task(
             out["completed_steps"] = c.completed
             return out
         if gen_id:
-            gen = await read_doc(c, gen_id, "read the recurring task")
             out["deleted_dates"] = await rct.add_deleted_dates(c, gen_id, gen, [iso_day(doc.get("day"))])
         removed = await clear_task_reminders(c, doc, item_id, clear_list=True)
         if removed:
@@ -1289,6 +1297,9 @@ async def delete_task(
         out["deleted"] = result
         out["completed_steps"] = c.completed
         out["note"] = "An open Marvin client shows the task until it is reloaded; do not touch the row before then."
+        if out.get("recurring_task_missing"):
+            out["note"] += (" The recurring task no longer exists, so no deletedDates was written and only this"
+                            " occurrence was deleted; other occurrences of it are deleted one by one.")
         if doc.get("db") == "Categories":
             out["note"] += (" Completed children do not show in /children and remain with the parent gone.")
             if doc.get("notebookId"):
