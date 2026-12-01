@@ -340,15 +340,22 @@ Everything below was verified against the live API (2026-08-19 through
 - Kudos (XP/level, read via `/kudos`) and reward points
   (claim/unclaim/spend/reset) are two separate systems. `/kudos` lacks
   `nextMultiplier` (MarvinAPI issue #5) — it's in `/me`.
-- `/markDone` does **not** award a task's reward points (cf. issue #6 for
-  kudos) — `claimRewardPoints` is a separate call.
+- `/markDone` **does** award the task's `rewardPoints` automatically,
+  whatever the strategy settings, and `unmark_done` takes them back
+  (live-tested 2026-12-01; on 2026-08-19 nothing was awarded). Claiming or
+  unclaiming the same task's points on top doubles them. The app's rules
+  (default points, frog bonus) are computed only in the app client, which
+  writes the result into `rewardPoints` before saving the completion;
+  through the API only the field counts (descriptions corrected in 1.8.2).
 - A `MANUAL` claim (`itemId: "MANUAL"`) **cannot be undone**: the server
   stores no entry for it, so `/unclaimRewardPoints` returns
   `404 "No such entry"` (with or without a `points` field), and claiming
   negative points is rejected with 400. The Marvin web app never uses
   `MANUAL` — it is an API-only facility. The only compensation is spending
   the same amount, which inflates the spent statistics.
-- `/spendRewardPoints` returns a 500 if the balance would go negative.
+- `/spendRewardPoints` returns a 500 if the balance would go negative. It
+  only changes the balance; the app's store (`Rewards` documents with
+  `spent[]`) is not touched.
 - The app's purchasable rewards are separate `db="Rewards"` documents that
   the public API **cannot reach at all** (live-tested 2026-08-29: `/rewards`
   and every variant 404, no rewards profile documents, and `/doc` needs an

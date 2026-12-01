@@ -580,7 +580,7 @@ async def create_task(
     ] = None,
     reward_points: Annotated[
         float | None,
-        Field(description="Reward points the task AWARDS on completion (coin + points in the list row when the Rewards strategy is on, verified in the app 2026-08-29; points are claimed via claim_reward_points). Do not set together with is_reward", ge=0),
+        Field(description="Reward points the task AWARDS on completion (coin + points in the list row when the Rewards strategy is on, verified in the app 2026-08-29). mark_done awards the field's points automatically and unmark_done takes them back (live-tested 2026-12-01, even with the Reward Points strategy off) - do not call claim/unclaim_reward_points for the same task, that doubles the points. The app's rules (default points, frog bonus) do not apply through the API, only the field. Do not set together with is_reward", ge=0),
     ] = None,
     daily_section: Annotated[
         str | None,
@@ -714,7 +714,13 @@ async def mark_done(
     checked off, and the next one is counted from today.
     If a step fails the response says which steps were done. Running time
     tracking is stopped and written to task.times. /markDone does not set
-    workedOnAt and does not stamp fieldUpdates, which the app does."""
+    workedOnAt and does not stamp fieldUpdates, which the app does.
+    Reward points: /markDone awards the task's rewardPoints automatically,
+    whatever the strategy settings (live-tested 2026-12-01; supersedes the
+    2026-08-19 finding). Do not call claim_reward_points for the same task -
+    that doubles the points. Without rewardPoints the completion awards 0:
+    the app's rules (default points, frog bonus) are computed only in the
+    app."""
     try:
         c = Chain()
         doc = await read_doc(c, item_id)
@@ -794,8 +800,10 @@ async def unmark_done(
     response says so and the habit is left untouched (undo always takes the
     latest entry). Open habit task (a partial record on a habit with a
     count): nothing is written — undo the record with record_habit
-    undo=true, as the app's undo does. Kudos are not adjusted; reward
-    points are undone with unclaim_reward_points. A permanent 500 = the
+    undo=true, as the app's undo does. Kudos are not adjusted. The
+    task's rewardPoints are taken back by the server (live-tested
+    2026-12-01) - do not call unclaim_reward_points for the same task, that
+    deducts them twice. A permanent 500 = the
     document does not exist."""
     try:
         c = Chain()
@@ -987,7 +995,7 @@ async def update_task(
     ] = None,
     reward_points: Annotated[
         float | None,
-        Field(description="Reward points the task AWARDS on completion (coin + points in the list row when the Rewards strategy is on, verified in the app 2026-08-29), 0 removes. Do not set together with isReward", ge=0),
+        Field(description="Reward points the task AWARDS on completion (coin + points in the list row when the Rewards strategy is on, verified in the app 2026-08-29), 0 removes. mark_done awards the field's points automatically and unmark_done takes them back (live-tested 2026-12-01, even with the Reward Points strategy off) - do not call claim/unclaim_reward_points for the same task, that doubles the points. The app's rules (default points, frog bonus) do not apply through the API, only the field. Do not set together with isReward", ge=0),
     ] = None,
     daily_section: Annotated[
         str | None,
@@ -2163,10 +2171,13 @@ async def claim_reward_points(
         str | None, Field(description="Date YYYY-MM-DD; omit for today (server timezone)")
     ] = None,
 ) -> dict:
-    """Award reward points for a completed task or manually.
-    Note: mark_done does not award a task's rewardPoints automatically
-    through the API (cf. issue #6 about kudos) — call this tool separately
-    afterwards. WARNING: a MANUAL award CANNOT be undone through the API
+    """Award reward points beyond a task's field, or manually.
+    Note: mark_done already awards the task's rewardPoints automatically
+    (live-tested 2026-12-01; supersedes the 2026-08-19 finding) - do NOT call
+    this tool for the same points after mark_done, that doubles them. Use it
+    for points without a task (MANUAL) or beyond the task's rewardPoints
+    field. The app's rules (default points, frog bonus) do not apply through
+    the API. WARNING: a MANUAL award CANNOT be undone through the API
     (verified live 2026-08-19: unclaim returns 404, negative points are
     rejected with 400). The only compensation is spend_reward_points for the
     same amount (which however inflates the spent statistics) — award MANUAL
@@ -2191,8 +2202,10 @@ async def unclaim_reward_points(
     ] = None,
 ) -> dict:
     """Undo a reward-point award tied to a task.
-    Undo a point award (e.g. after a misclick, or when the task was
-    un-completed with unmark_done). Only works for awards tied to a real
+    Undoes an award made with claim_reward_points (e.g. after a misclick).
+    Not a follow-up to unmark_done: it already takes back the task's
+    rewardPoints (live-tested 2026-12-01), so unclaiming afterwards deducts
+    them twice. Only works for awards tied to a real
     task ID: Marvin's server stores no entry for MANUAL awards (verified
     live 2026-08-19, /unclaimRewardPoints responds 404 'No such entry').
     Compensate a MANUAL award with spend_reward_points for the same amount
@@ -2222,6 +2235,8 @@ async def spend_reward_points(
     ] = None,
 ) -> dict:
     """Spend reward points on a reward.
+    Only deducts points from the balance: the app's store (Rewards documents
+    with spent[]) is not touched, so the purchase does not show there.
     Note (verified live): the API
     responds 500 Internal Server Error if the balance would go negative —
     check the balance (get_account_info) before large purchases."""
@@ -2416,10 +2431,10 @@ CAPABILITIES: list[tuple[str, list[tuple[str, str, str | None]]]] = [
         ("update_task", "Change title, note, day (moves the clock time's reminder as the app does), clock time, own reminders, size, subtasks (add, check off, rename), deadline, labels, estimate, sections, date fields, backburner, orbit, snooze, time block",
          "recurrence rules (update_recurring_task); completion (mark_done)"),
         ("set_priority", "Priority P1-P3/low (isStarred 3/2/1/-1) and dread/frog 1-4 on a task", None),
-        ("mark_done", "Complete a task; cleans up reminders as the app does; records the habit on habit tasks (with a count: checked off when the target is reached)", "projects (mark_project_done); reward points are not awarded automatically"),
+        ("mark_done", "Complete a task; cleans up reminders as the app does; records the habit on habit tasks (with a count: checked off when the target is reached)", "projects (mark_project_done); claim_reward_points for the same points (the task's rewardPoints are awarded automatically, the app's default points and frog bonus are not)"),
         ("mark_project_done", "Close a project in two steps: list open children with a code, then check them off and close the project with the app's fields",
          "sub-projects, habit tasks and occurrences among the children (close them first); workedOnAt on the children (which the app sets); undo (the app); kudos for the project"),
-        ("unmark_done", "Undo a completion and the habit's record (if it is the task's)", "projects (reopened in the app); kudos; the clock time's reminder is not restored (as in the app); a partial record on an open habit task — use record_habit undo"),
+        ("unmark_done", "Undo a completion and the habit's record (if it is the task's)", "projects (reopened in the app); kudos; unclaim_reward_points for the same points (the task's rewardPoints are taken back automatically); the clock time's reminder is not restored (as in the app); a partial record on an open habit task — use record_habit undo"),
         ("delete_task", "Delete permanently; clears reminders first; scope=all deletes a recurring task (via an occurrence or its own id) with its open occurrences; projects and categories only without open children", "undo; habit recurrences; projects with open children; the project's notebook (delete_notebook); an open client shows the row until reloaded"),
         ("get_today_items", "Open items with day <= date; hides occurrences as the app does (If you miss one)", "recurring occurrences before a Marvin client has opened after the day rolled over"),
         ("get_due_items", "Open items with deadline <= date; hides Keep just one as the app does", None),
@@ -2466,9 +2481,9 @@ CAPABILITIES: list[tuple[str, list[tuple[str, str, str | None]]]] = [
     ]),
     ("Rewards", [
         ("get_kudos", "Kudos, level, kudosRemaining", "nextMultiplier (only in /me)"),
-        ("claim_reward_points", "Award reward points for a completed task or MANUAL", "undoing a MANUAL award"),
-        ("unclaim_reward_points", "Undo an award tied to a task", "MANUAL awards"),
-        ("spend_reward_points", "Spend reward points", "a negative balance (the server answers 500)"),
+        ("claim_reward_points", "Award reward points manually (MANUAL) or beyond the task's field", "undoing a MANUAL award; the points mark_done already awarded (double points)"),
+        ("unclaim_reward_points", "Undo a claim_reward_points award tied to a task", "MANUAL awards; after unmark_done (deducts twice)"),
+        ("spend_reward_points", "Spend reward points (deducts from the balance)", "a negative balance (the server answers 500); the app's store (Rewards, spent[])"),
         ("reset_reward_points", "Reset points and history permanently", "undo"),
     ]),
     ("Reminders", [

@@ -192,7 +192,7 @@ write) — documented in the descriptions as an orphan risk.
 | `done`/`doneAt` | supported | `mark_done` (via `/markDone` — never `/doc/update`, MarvinAPI issue #6), `unmark_done`; reading via `get_done_items` (`/doneItems`, Level 4) |
 | `backburner` | supported | `create_task`, `update_task` — only effective on unscheduled tasks; day trumps the flag in the UI (verified in the app 2026-08-29) |
 | `isReward` | supported (discouraged) | `create_task` — documented Task field with no observed function: the app's purchasable rewards are separate `db="Rewards"` documents that the public API cannot reach (live-tested 2026-08-29: /rewards and variants 404, no rewards profile documents, app rewards are not Tasks); the flag produced no UI effect |
-| `rewardPoints` | supported | `create_task`, `update_task` — points the task AWARDS; coin + points in the list row with the Rewards strategy on (verified in the app 2026-08-29) |
+| `rewardPoints` | supported | `create_task`, `update_task` — points the task AWARDS; coin + points in the list row with the Rewards strategy on (verified in the app 2026-08-29). `/markDone` awards the field's points automatically and `unmark_done` takes them back, even with the strategy off (live-tested 2026-12-01); the app's default points and frog bonus are computed only in the app |
 | `dailySection` | supported | `create_task`, `update_task` (dailyStructure strategy) |
 | `bonusSection` | supported | `create_task`, `update_task` (bonusStructure strategy) |
 | `customSection` | supported | `create_task`, `update_task` (customStructure strategy) |
