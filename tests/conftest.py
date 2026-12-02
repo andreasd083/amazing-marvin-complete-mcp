@@ -62,3 +62,24 @@ def transport() -> RecordingTransport:
 def init_server(settings, transport):
     server.init(settings, transport=transport)
     yield server
+
+
+@pytest.fixture(autouse=True)
+def no_profile_reads(monkeypatch):
+    """Account settings (dayStartTime, strategies.rollover) are not read in
+    the older tests: the documents are assumed missing. Tests of profile.py
+    lift the patch with the real_profile_reads fixture."""
+    from marvin_mcp import profile
+
+    async def absent(key):
+        return None, False, True
+
+    monkeypatch.setattr(profile, "read_profile_item", absent)
+    profile.reset()
+
+
+@pytest.fixture
+def real_profile_reads(monkeypatch):
+    from marvin_mcp import profile
+
+    monkeypatch.setattr(profile, "read_profile_item", profile._real_read_profile_item)

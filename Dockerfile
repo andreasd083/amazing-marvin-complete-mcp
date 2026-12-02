@@ -14,7 +14,7 @@ RUN useradd --system --uid 10003 --create-home --shell /usr/sbin/nologin marvinm
 WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY marvin_mcp ./marvin_mcp
-RUN pip install --no-cache-dir ".[http]" && pip cache purge || true
+RUN pip install --no-cache-dir .
 
 ENV STATE_DIR=/data \
     MCP_TRANSPORT=http \

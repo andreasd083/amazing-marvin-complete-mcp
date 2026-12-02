@@ -19,7 +19,7 @@ from . import chain as chainmod
 from . import recurrence as rec
 from . import taskreminders as tr
 from .chain import Chain
-from .client import MarvinError, local_today
+from .client import MarvinError
 from .config import TIMEZONE
 from .server import (
     ADDITIVE,
@@ -30,6 +30,7 @@ from .server import (
     check_iso_date,
     clean_title,
     get_client,
+    user_today,
     invalidate_missed_mode,
     make_setters,
     mcp,
@@ -190,7 +191,7 @@ async def create_recurring_task(
     custom: Annotated[str | None, Field(description="custom: an RRULE string, e.g. 'RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=FR'")] = None,
     starts_on: Annotated[str | None, Field(description="Starts on YYYY-MM-DD; defaults to today")] = None,
     ends_on: Annotated[str | None, Field(description="Stop repeating on YYYY-MM-DD")] = None,
-    create_occurrences: Annotated[AheadArg | None, Field(description="Create occurrences: default (the account's default) or 0/1/3/7/14/30 days ahead")] = None,
+    create_occurrences: Annotated[AheadArg | None, Field(description="Create occurrences: default (the account's default) or 0/1/3/7/14/30 days ahead. The account default applies per type (the app's 'Use my default', seen 2026-12-01/02): Daily and Every 1 day 15, X times/week and Every X days 30; Monthly seen both as 30 and as 'next one only'; After completion has no window")] = None,
     if_you_miss_one: Annotated[MissArg | None, Field(description="If you miss one; default = the account's setting")] = None,
     hard_deadline_days: Annotated[int | None, Field(description="Hard deadline: days after the occurrence's day", ge=0, le=365)] = None,
     only_weekdays: Annotated[bool | None, Field(description="Only on weekdays (Mon-Fri), only for the types the dialog offers it on. A month day on a weekend is moved to Friday (verified); every_x_days then counts in weekdays (inferred)")] = None,
@@ -218,7 +219,7 @@ async def create_recurring_task(
     from a series; the documentation does not mention the type)."""
     try:
         notes: list[str] = []
-        start_s = starts_on or local_today()
+        start_s = starts_on or await user_today()
         check_iso_date(start_s, "starts_on")
         start = rec.parse_day(start_s)
         tf = type_fields(repeat, start, weekday, month_day, weekdays, interval, after_days, on_days, off_days, custom)
@@ -314,8 +315,12 @@ async def update_recurring_task(
     (without deletedDates: they do not come back if they do not match the
     rule, and outside the window they should come back). Changed
     occurrences, occurrences before today, custom rules that are not RRULEs
-    and Only on weekdays are listed only. Deleted occurrences can remain
-    visible in an open client until it reloads. New occurrences follow a rule
+    and Only on weekdays are listed only. "Untouched" = no stamp more than
+    10 s after generatedAt (except masterRank, dueDate, updatedAt), the day
+    unchanged and no tracked time (times/duration), as the app's "Ones you
+    edited or tracked time on stay" (verified 2026-12-01/02). Removed
+    occurrences' reminders (the reminders list and rt_ entries from
+    reminderTimes) are deleted on the server. New occurrences follow a rule
     and properties changed via the API, counted from the start day.
     Custom accepts only an RRULE string.
     Lowering Create occurrences via the API removes nothing, not even at the
@@ -338,7 +343,7 @@ async def update_recurring_task(
             new_repeat = repeat or rec.TYPE_NAMES.get(cur_type, "")
             if new_repeat == "after_completion" or cur_type == "echo":
                 return {"error": "Changing to or from After completion is not supported; create the recurring task again."}
-            start = rec.parse_day(gen.get("repeatStart") or local_today())
+            start = rec.parse_day(gen.get("repeatStart") or await user_today())
             defaults = {
                 "weekday": next((k for k, v in rec.WEEKDAY_NAMES.items() if v == gen.get("day")), None),
                 "month_day": gen.get("date"),
@@ -379,24 +384,30 @@ async def update_recurring_task(
             if to_default:
                 new_gen.pop("createAhead", None)
             occ = await c.step("read the occurrences", lambda: _occurrences(new_gen))
-            plan = rec.cleanup_plan(new_gen, occ, datetime.now(TIMEZONE).date())
+            plan = rec.cleanup_plan(new_gen, occ, rec.parse_day(await user_today()))
             out["cleanup"] = {"mode": rec.CLEANUP_MODE, "anchor": plan["anchor"], "window_checked": plan["window_checked"],
                               "to_remove": plan["remove"], "kept": plan["keep"], "list_only": plan["list_only"]}
             if plan["remove"] and (confirm or rec.CLEANUP_MODE == "auto"):
                 docs = {o.get("_id"): o for o in occ}
+                rtimes = new_gen.get("reminderTimes") or []
                 with_rem = [i["id"] for i in plan["remove"] if tr.has_reminder_state(docs.get(i["id"], {}))]
                 for oid in with_rem:
                     await c.step(f"clear reminders {oid}", lambda oid=oid: get_client().update_doc(
                         oid, make_setters({"reminderTime": None, "reminders": []})))
-                if with_rem:
-                    ids = with_rem + [r for oid in with_rem for r in tr.reminder_ids_of(docs[oid])]
+                # An occurrence's rt_ entries from the recurring task's
+                # reminderTimes are removed also when its reminders list is empty.
+                ids = with_rem + [r for oid in with_rem for r in tr.reminder_ids_of(docs[oid])]
+                for i in plan["remove"]:
+                    ids += [r for r in tr.recurring_reminder_ids(docs.get(i["id"], {}), rtimes) if r not in ids]
+                if ids:
                     await c.step("delete server reminders", lambda: get_client().delete_reminders(ids))
+                    out["cleanup"]["reminders_removed"] = ids
                     await c.pause(chainmod.DELETE_SYNC_PAUSE_S)
                 for item in plan["remove"]:
                     oid = item["id"]
                     await c.step(f"delete {oid}", lambda oid=oid: get_client().delete_doc(oid))
                 out["cleanup"]["removed"] = [i["id"] for i in plan["remove"]]
-                notes.append("An open client may show the deleted occurrences until it reloads (API bug).")
+                notes.append("Current clients remove the rows at once (verified 2026-12-01/02); an older client may show them until it reloads.")
             elif plan["remove"]:
                 notes.append("Nothing was removed: run again with confirm=true to remove to_remove.")
         out["notes"] = notes

@@ -178,10 +178,21 @@ def rule_anchor(gen: dict, today: date) -> date:
 # masterRank, dueDate and updatedAt on untouched occurrences (they sit at
 # _rev 2), so the revision says nothing. An occurrence is untouched when no
 # other key in fieldUpdates has a stamp later than generatedAt +
-# UNTOUCHED_GRACE_MS and day is the date in the id. Without generatedAt it
-# counts as changed.
+# UNTOUCHED_GRACE_MS, day is the date in the id and no time is tracked on
+# it. Without generatedAt it counts as changed.
+# 1.9.0: the grace period is 10 s (was 60 s). The app kept occurrences whose
+# title or note was stamped 38-54 s after generatedAt (verified 2026-12-01),
+# where 60 s would have counted them as untouched. Occurrences with tracked
+# time are kept, as the app says: "Ones you edited or tracked time on stay"
+# (Android help text): times non-empty or duration > 0.
 UNTOUCHED_IGNORED_STAMPS = frozenset({"masterRank", "dueDate", "updatedAt"})
-UNTOUCHED_GRACE_MS = 60_000
+UNTOUCHED_GRACE_MS = 10_000
+
+
+def has_tracked_time(occ: dict) -> bool:
+    times = occ.get("times")
+    duration = occ.get("duration")
+    return bool(times) or (isinstance(duration, (int, float)) and duration > 0)
 
 
 def occurrence_untouched(occ: dict) -> bool:
@@ -191,6 +202,8 @@ def occurrence_untouched(occ: dict) -> bool:
     oid = str(occ.get("_id") or "")
     id_day = oid.split("_", 1)[0] if "_" in oid else None
     if id_day != occ.get("day"):
+        return False
+    if has_tracked_time(occ):
         return False
     limit = gen_at + UNTOUCHED_GRACE_MS
     for key, stamp in (occ.get("fieldUpdates") or {}).items():
@@ -226,7 +239,7 @@ def cleanup_plan(gen: dict, occurrences: list[dict], today: date) -> dict:
             keep.append({**row, "reason": "before today"})
             continue
         if not occurrence_untouched(occ):
-            keep.append({**row, "reason": "changed (stamped after generation, moved day or missing generatedAt)"})
+            keep.append({**row, "reason": "changed (stamped after generation, moved day, tracked time or missing generatedAt)"})
             continue
         if not ok:
             listed.append({**row, "reason": why})

@@ -56,12 +56,12 @@ silently truncates longer text since v2.1.280.
 | Area | Can via MCP | Cannot via MCP (done in the app) |
 |---|---|---|
 | Tasks | create/update/complete/delete, priority and frog 1–4, size, subtasks, a time of day and own reminders in the app's form, day, deadline, labels, estimate, note, sections, planned week/month, review date, backburner, orbit, snooze, time block; complete a project with its open tasks (two steps); read today's, due and done, filtered as the app shows them | startDate at creation (update_task afterwards); fixing occurrences that already exist; reopening a completed project |
-| Recurring tasks | create all eleven types (custom only as an RRULE string), change rule/window/place/properties, clean up occurrences that no longer fit (list, confirm) | reminders/frog on recurring tasks, recurring projects, custom rules in words |
+| Recurring tasks | create all eleven types (custom only as an RRULE string), change rule/window/place/properties, clean up occurrences that no longer fit (list, confirm; edited and time-tracked ones are kept, their reminders removed) | a reminder on a recurring task (app: the Reminders chip on an occurrence, tab Every ...), frog on recurring tasks, recurring projects, custom rules in words |
 | Notebooks | list, read, search, create, rename, sections, pages: create/edit/move/delete, delete a notebook in two steps | undo (no trash via the API) |
-| Structure | the hierarchy, children, create/update/convert categories and projects, labels on both, color, icon, note; read labels and goals | creating/editing labels, goals, smart lists, strategies |
+| Structure | the hierarchy, children, create/update/convert categories and projects, labels on both, color, icon, note; read labels and goals with tracker progress | creating/editing labels, goals, smart lists, strategies |
 | Habits | list, tracking record, record/undo; habit tasks are recorded on mark_done and undone on unmark_done | creating/editing habits |
 | Time | today's time blocks with mapping, create a block, time tracking start/stop/history | the smart-time-block mapping on a block |
-| Rewards | kudos, award/undo/spend/reset reward points | undoing a MANUAL award; reading the app's Rewards |
+| Rewards | kudos, award/undo/spend/reset reward points | undoing a MANUAL award; reading or buying in the app's Reward Shop (no list endpoint) |
 | Reminders | own reminders on a task (list + server entry), standalone, delete; time of day via update_task | — |
 | Calendar | create an event (experimental) | reading/editing events |
 | Account | test, account info, call budget, capability overview | — |
@@ -149,7 +149,20 @@ story:
 put a reverse proxy with TLS in front, and for Claude custom connectors an
 OAuth 2.1-capable MCP auth proxy. A `Dockerfile` for HTTP mode is included
 (runs as a non-root user; mount a volume on `/data` to persist the daily
-rate-limit counter across restarts).
+rate-limit counter across restarts). From 1.9.0 every release tag also
+publishes a ready-made image (linux/amd64 and linux/arm64, with provenance
+and an SBOM) to the GitHub Container Registry:
+
+```bash
+docker run -d -p 8787:8787 -v marvin-mcp-data:/data \
+  -e MCP_AUTH_TOKEN_FILE=/run/secrets/mcp_auth_token \
+  -e MARVIN_API_TOKEN_FILE=/run/secrets/marvin_api_token \
+  -v /path/to/secrets:/run/secrets:ro \
+  ghcr.io/andreasd083/amazing-marvin-complete-mcp:1.9.0
+```
+
+Tags: the full version, `major.minor` and `latest`. The container refuses to
+start without `MCP_AUTH_TOKEN` (or `MCP_AUTH_TOKEN_FILE`).
 
 ### Configuration
 
@@ -259,9 +272,9 @@ Everything below was verified against the live API (2026-08-19 through
   stored on tasks as `isStarred: -1` (magic words `*low`/`*p0`); projects
   do not have it — the app clears the priority when converting a low
   priority task into a project. `set_priority`/`create_task` accept `-1`.
-- **Completed tasks are readable** via the **undocumented** endpoint
-  `GET /doneItems?date=YYYY-MM-DD` (missing from the OpenAPI spec and the
-  wiki; live-tested 2026-08-30, may disappear without notice). It filters
+- **Completed tasks are readable** via the endpoint
+  `GET /doneItems?date=YYYY-MM-DD` (documented in the help center since
+  2026-10-04; live-tested 2026-08-30). It filters
   on the task's `day`, not on `doneAt`, and a past `day` survives
   completion both in the app and via `/markDone` (the app sets `day` to
   today only on unscheduled and future-dated tasks). `get_done_items`
@@ -292,8 +305,14 @@ Everything below was verified against the live API (2026-08-19 through
 - Read endpoints (`/todayItems`, `/dueItems`) are pure date filters:
   backburner, startDate and orphan status (dead parentId) do not affect
   them — and orphans never show up under `unassigned` (live-tested
-  2026-08-29). `/todayItems?date=X` returns all open items with `day` <= X,
-  not just day X (live-tested 2026-09-11, rollover enabled). `/markDone`
+  2026-08-29). `/todayItems?date=X` returns all open items with `day` <= X
+  when the account's rollover is on (`strategies.rollover`), otherwise only
+  day X (verified 2026-12-01, one measurement per mode); `get_today_items`
+  reads the setting (cached for an hour) and says which mode applies.
+  Snoozed tasks (`itemSnoozeTime` after now) are returned by the server but
+  hidden by the app (verified 2026-12-02); `get_today_items` and
+  `get_due_items` count them in `snoozed_count` and include them only with
+  `include_snoozed`. `/markDone`
   stops running time tracking and now also
   writes `task.times` (live-tested 2026-09-02; it did not on 2026-08-29 —
   server behavior changed). A direct `/track STOP` still does not write
@@ -320,8 +339,11 @@ Everything below was verified against the live API (2026-08-19 through
 - **The app's view after API writes** (live-tested 2026-09-12, PWA +
   Windows desktop app 1.70.0, both open at the same time): creating,
   field changes and moves between category/Inbox render immediately with
-  no action needed. **Deletions do not render at all** — neither waiting
-  nor switching views helps. The same held for a cleared
+  no action needed. Deletions did not render at all then. **Since
+  2026-12-01/02 (web app 1.71.4 and the desktop app, one measurement
+  each)** an API-deleted row disappeared within seconds without a reload
+  and did not come back; the rule below is kept for older clients. The
+  same held for a cleared
   `plannedWeek`/`plannedMonth` with Planning Ahead on (2026-08-29) and for
   strategy toggling (method rule since 2026-08-29). Rule of action:
   (1) confirm the server with a read (`get_children` on the parent — the
@@ -336,14 +358,49 @@ Everything below was verified against the live API (2026-08-19 through
   client's view — not to be confused with `get_done_items`' own 30-minute
   cache, which goes the other way (app → MCP).
 
+**Day Starts At, 200 with an error body, recurring reminders** (1.9.0)
+- **Day Starts At** (`dayStartTime` in ProfileItems, "HH:MM", the app's
+  choices Midnight to 6 AM): the server ignores it — `/markDone` at 01:00
+  with a 03:00 start set `day` to the calendar date (verified 2026-12-02).
+  Since 1.9.0 the server's "today" is the previous day before the day start
+  (only 00:00-06:00 is accepted, cached for an hour), and `mark_done` moves
+  a day the server set back to the user's day with one extra write; points
+  and `doneAt` stay, and the app's Logbook follows `day` (verified
+  2026-12-02). That the app itself counts the night this way is inferred
+  from the setting, not verified inside the window. The rate limiter's
+  daily counter does not follow the day start.
+- **200 with `{error}`**: `/doc/delete` once answered HTTP 200 with
+  CouchDB's `{"error":"too_many_requests",...}` and the document was still
+  there (verified 2026-12-01). Since 1.9.0 the client treats any 2xx body
+  with `error` as an error (`too_many_requests` as a 429 with the usual
+  pause); the exception is `GET /doc` with `not_found` (`reason` `deleted`
+  or `missing`).
+- **Reminders on recurring tasks** are set in the app with the Reminders
+  chip on an occurrence, tab "Every ...": the recurring task gets
+  `reminderTimes` (`["21:00"]`), every occurrence a `reminders` entry with
+  id `rt_<occurrence id>_<YYYY-MM-DD>_<HHMM>`, and the server a type M
+  reminder with the same id (verified 2026-12-02). When the MCP deletes an
+  occurrence (`delete_task`, the cleanup in `update_recurring_task`) it
+  removes those server reminders too, also derived from `reminderTimes`
+  when the occurrence's list is empty. Writing `reminderTimes` itself is
+  not offered.
+- **Goals and trackers**: a goal names its tracker with the key
+  `trackerProgress_<trackerId>`; the tracker is readable with
+  `/doc?id=<trackerId>` and its `history` is a flat list `[t0, v0, t1, v1,
+  ...]`, one pair per check-in. `get_goals` shows the latest pair (one call
+  per tracker, at most 10). Tasks created through the API get no `g_in_`
+  goal link (verified 2026-12-01).
+
 **Reward points & kudos**
 - Kudos (XP/level, read via `/kudos`) and reward points
   (claim/unclaim/spend/reset) are two separate systems. `/kudos` lacks
   `nextMultiplier` (MarvinAPI issue #5) — it's in `/me`.
 - `/markDone` **does** award the task's `rewardPoints` automatically,
   whatever the strategy settings, and `unmark_done` takes them back
-  (live-tested 2026-12-01; on 2026-08-19 nothing was awarded). Claiming or
-  unclaiming the same task's points on top doubles them. The app's rules
+  (live-tested 2026-12-01; on 2026-08-19 nothing was awarded). Marvin keeps
+  one award per task: a claim after `mark_done` does nothing and an unclaim
+  after `unmark_done` gets 404 (verified twice; the 1.8.2 wording "doubles"
+  was wrong, corrected in 1.9.0). The app's rules
   (default points, frog bonus) are computed only in the app client, which
   writes the result into `rewardPoints` before saving the completion;
   through the API only the field counts (descriptions corrected in 1.8.2).
@@ -353,14 +410,18 @@ Everything below was verified against the live API (2026-08-19 through
   negative points is rejected with 400. The Marvin web app never uses
   `MANUAL` — it is an API-only facility. The only compensation is spending
   the same amount, which inflates the spent statistics.
-- `/spendRewardPoints` returns a 500 if the balance would go negative. It
-  only changes the balance; the app's store (`Rewards` documents with
-  `spent[]`) is not touched.
+- `/spendRewardPoints` returns **400 "Not enough reward points"** if the
+  balance is too low (verified 2026-12-01; it was 500 on 2026-08-19);
+  `spend_reward_points` turns that into a clear error. It only changes the
+  balance; the app's Reward Shop (`Rewards` documents: a purchase in the app
+  writes `earned[]`, using the reward `spent[]`) is not touched.
 - The app's purchasable rewards are separate `db="Rewards"` documents that
   the public API **cannot reach at all** (live-tested 2026-08-29: `/rewards`
   and every variant 404, no rewards profile documents, and `/doc` needs an
-  ID you can't discover). The Task field `isReward` is decoupled from the
-  app's reward flow and produced no UI effect when set via the API.
+  ID you can't discover), so there is no tool to read the shop. The Task
+  field `isReward` marks a reward activity: with the Reward Tasks strategy
+  (`strategies.rewardTasks`) on, the row is drawn with a rainbow background
+  (seen in the app 2026-12-01); it is not linked to the shop.
 
 **Reminders**
 - A *task* reminder in Marvin is two writes that only the app keeps in
@@ -403,11 +464,15 @@ Everything below was verified against the live API (2026-08-19 through
   our report — our earlier "no aggregation" came from a mis-designed test
   that set estimates on both the project and its children).
 - Snoozed tasks (`itemSnoozeTime`) are hidden from the category view too —
-  the wiki's "everywhere except the master list" doesn't hold there.
+  the wiki's "everywhere except the master list" doesn't hold there
+  (seen again 2026-12-02 in Today, My To-dos and the Inbox category view).
 - `timeBlockSection` links a task to a time block's section in Today — but
-  only if the Time Block Sections strategy is on, the day view is grouped
-  by time block (Group by → Group by time block section; set per device,
-  not synced) and the task is scheduled on the block's day. Unscheduled
+  only if the Time Blocking strategy is on (`strategies.timeBlocking`;
+  called Time Block Sections before app 1.71.4), the day view is grouped
+  by time block (Group by → Time block section; stored in the synced
+  database as `listViewSettings.dailyTasks.groupBy`, effect on another
+  device untested) and the task is scheduled on the block's day. The
+  section also shows after the block's end time (seen 2026-12-01). Unscheduled
   tasks with the field set do not appear in Today at all. The block needs
   no label/category mapping of its own; that mapping (Smart Time Block) is
   a second, independent route. Verified in the app 2026-09-17 (1.70.0.0,

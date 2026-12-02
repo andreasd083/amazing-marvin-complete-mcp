@@ -29,6 +29,7 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from . import chain as chainmod
+from . import profile as prof
 from . import taskreminders as tr
 from .chain import Chain, ChainError
 from .client import MarvinClient, MarvinError, local_today
@@ -84,6 +85,7 @@ def init(settings: Settings, transport=None) -> None:
     _client = MarvinClient(settings, _limiter, transport=transport)
     _done_cache.clear()
     _missed_cache.clear()
+    prof.reset()
     for hook in RESET_HOOKS:
         hook()
 
@@ -126,6 +128,17 @@ def forget_done(item_id: str) -> None:
         if len(kept) != len(items):
             items[:] = kept
             result["count"] = len(items)
+
+
+async def user_today() -> str:
+    """The user's 'today': the calendar day in the configured timezone, but
+    the previous day before the account's Day Starts At (dayStartTime
+    00:00-06:00, read and cached for an hour; profile.py). Without the
+    setting it is local_today()."""
+    start = await prof.day_start_minutes()
+    if not start:
+        return local_today()
+    return prof.shifted_today(prof.now_local(), start)
 
 
 def now_ms() -> int:
@@ -322,17 +335,23 @@ def day_noon_ms(day: str) -> int:
     return int(dt.timestamp() * 1000)
 
 
-async def clear_task_reminders(c: Chain, doc: dict, item_id: str, *, clear_list: bool) -> list[str]:
+async def clear_task_reminders(c: Chain, doc: dict, item_id: str, *, clear_list: bool,
+                               extra_ids: list[str] | None = None) -> list[str]:
     """Clean up server entries T (the task's id) and M (ids from reminders)
     and clear reminderTime; the reminders list is cleared only when
-    clear_list (deletion). Returns the ids removed on the server."""
-    if not tr.has_reminder_state(doc):
+    clear_list (deletion). extra_ids: derived rt_ ids for an occurrence of a
+    recurring task with reminderTimes, removed also when the list is empty.
+    Returns the ids removed on the server."""
+    state = tr.has_reminder_state(doc)
+    if not state and not extra_ids:
         return []
-    fields: dict[str, Any] = {"reminderTime": None}
-    if clear_list:
-        fields["reminders"] = []
-    await c.step("clear the reminder fields", lambda: get_client().update_doc(item_id, make_setters(fields)))
-    ids = [item_id] + tr.reminder_ids_of(doc)
+    if state:
+        fields: dict[str, Any] = {"reminderTime": None}
+        if clear_list:
+            fields["reminders"] = []
+        await c.step("clear the reminder fields", lambda: get_client().update_doc(item_id, make_setters(fields)))
+    ids = ([item_id] if state else []) + tr.reminder_ids_of(doc)
+    ids += [i for i in extra_ids or [] if i not in ids]
     await c.step("remove the server entries", lambda: get_client().delete_reminders(ids))
     return ids
 
@@ -450,8 +469,23 @@ def hidden_occurrences(items: list, modes: dict[str, str], target: str, kind: st
     return hidden
 
 
-async def filtered_listing(items: list, target: str, kind: str, include_hidden: bool, head: dict) -> dict:
-    today = local_today()
+def snoozed_ids(items: list, now_ms_value: float) -> set[str]:
+    """Ids of items with itemSnoozeTime in the future (epoch ms). The server
+    does not filter on snooze; the app hides them in Today, My To-dos and
+    the category view (verified 2026-12-02)."""
+    out: set[str] = set()
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        t = it.get("itemSnoozeTime")
+        if isinstance(t, (int, float)) and t > now_ms_value:
+            out.add(str(it.get("_id")))
+    return out
+
+
+async def filtered_listing(items: list, target: str, kind: str, include_hidden: bool, head: dict,
+                           *, today: str | None = None, include_snoozed: bool = False) -> dict:
+    today = today or local_today()
     gen_ids = {
         it["recurringTaskId"] for it in items
         if isinstance(it, dict) and it.get("recurringTaskId") and not it.get("done")
@@ -460,14 +494,27 @@ async def filtered_listing(items: list, target: str, kind: str, include_hidden: 
     modes, failed, reads = await missed_modes(gen_ids) if gen_ids else ({}, [], 0)
     logger.debug("Filter %s: %d recurring-task reads (%d candidates)", kind, reads, len(gen_ids))
     hidden = hidden_occurrences(items, modes, target, kind)
-    shown = items if include_hidden else [it for it in items if str(it.get("_id")) not in hidden]
-    out: dict[str, Any] = {**head, "count": len(shown), "items": shown, "hidden_count": len(hidden)}
+    snoozed = snoozed_ids(items, prof.now_local().timestamp() * 1000)
+    shown = [
+        it for it in items
+        if (include_hidden or str(it.get("_id")) not in hidden)
+        and (include_snoozed or str(it.get("_id")) not in snoozed)
+    ]
+    out: dict[str, Any] = {**head, "count": len(shown), "items": shown, "hidden_count": len(hidden),
+                           "snoozed_count": len(snoozed)}
     if hidden:
         out["hidden"] = [
             {"id": it.get("_id"), "title": it.get("title"), "day": it.get("day")}
             for it in items if str(it.get("_id")) in hidden
         ]
         out["hidden_included"] = include_hidden
+    if snoozed:
+        out["snoozed"] = [
+            {"id": it.get("_id"), "title": it.get("title"), "day": it.get("day"),
+             "snoozed_until": datetime.fromtimestamp(it["itemSnoozeTime"] / 1000, TIMEZONE).strftime("%Y-%m-%d %H:%M")}
+            for it in items if str(it.get("_id")) in snoozed
+        ]
+        out["snoozed_included"] = include_snoozed
     if any(m == "" for m in modes.values()):
         out["assumption"] = "Recurring tasks using the account default ('Use my default') are assumed to be Keep them all and are not filtered."
     if failed:
@@ -576,11 +623,11 @@ async def create_task(
     ] = None,
     is_reward: Annotated[
         bool | None,
-        Field(description="Documented Task field with no observed function — normally do NOT use. The app's purchasable rewards are separate Rewards documents that the public API cannot reach at all (live-tested 2026-08-29: no endpoint exists, and app rewards are not Tasks); the flag on a Task produced no UI effect. Never combine with reward_points"),
+        Field(description="Mark the task as a reward activity (isReward, 'Make reward' in the app). With the Reward Tasks strategy on (strategies.rewardTasks) the row is drawn with a rainbow background (seen in the app 2026-12-01); without the strategy nothing shows. Not linked to the app's Reward Shop (Rewards documents) and sets no rewardId (verified 2026-12-01). Never combine with reward_points"),
     ] = None,
     reward_points: Annotated[
         float | None,
-        Field(description="Reward points the task AWARDS on completion (coin + points in the list row when the Rewards strategy is on, verified in the app 2026-08-29). mark_done awards the field's points automatically and unmark_done takes them back (live-tested 2026-12-01, even with the Reward Points strategy off) - do not call claim/unclaim_reward_points for the same task, that doubles the points. The app's rules (default points, frog bonus) do not apply through the API, only the field. Do not set together with is_reward", ge=0),
+        Field(description="Reward points the task AWARDS on completion (coin + points in the list row with the points strategy on, verified in the app 2026-08-29). mark_done awards the field's points and unmark_done takes them back, whatever the strategies strategies.rewardPoints (Reward Points, app 1.72) and strategies.rewards (Rewards) say (live-tested 2026-12-01). claim/unclaim_reward_points are not needed for the same task: Marvin keeps one award per task, so claim after mark_done does nothing and unclaim after unmark_done gets 404 (verified twice). The app's rules (default points, frog bonus) do not apply through the API, only the field. Do not set together with is_reward", ge=0),
     ] = None,
     daily_section: Annotated[
         str | None,
@@ -595,7 +642,7 @@ async def create_task(
     ] = None,
     time_block_section: Annotated[
         str | None,
-        Field(description="Time block ID (from get_today_time_blocks, or time_block_id from create_time_block). Points the task at a time block; the task then appears under that block's section in Today. Three conditions (verified in the app 2026-09-17, 1.70.0.0, PWA + desktop): (1) the Time Block Sections strategy is on, (2) the day view is grouped by time block (Group by → Group by time block section — set per device, not synced; help article 1950243), (3) the task is scheduled on the block's day (day ≤ that date) — an unscheduled task with the field set is stored but does not appear in Today at all. Without (2) no sections render and the field looks inert. The field is sufficient on its own: the block needs no label/category/smart list, and blocks from create_time_block behave like blocks created in the app. The block's own Smart Time Block mapping (label/category) is a second, independent route that catches matching tasks without this field. The section shows before the block's start time (after its end: untested). The field is not exposed in the app's task settings — the app sets it when a task is added directly inside a block section"),
+        Field(description="Time block ID (from get_today_time_blocks, or time_block_id from create_time_block). Points the task at a time block; the task then appears under that block's section in Today. Three conditions (verified in the app 2026-09-17 and 2026-12-01): (1) the Time Blocking strategy is on (strategies.timeBlocking in app 1.71.4; formerly called Time Block Sections), (2) the day view is grouped by time block (Group by → Time block section; stored in the synced database as listViewSettings.dailyTasks.groupBy, verified 2026-12-01, effect on another device untested), (3) the task is scheduled on the block's day (day ≤ that date) — an unscheduled task with the field set is stored but does not appear in Today at all. Without (2) no sections render and the field looks inert. The field is sufficient on its own: the block needs no label/category/smart list, and blocks from create_time_block behave like blocks created in the app. The block's own Smart Time Block mapping (label/category) is a second, independent route that catches matching tasks without this field. The section shows both before the block's start time and after its end (seen in the app 2026-12-01). The field is not exposed in the app's task settings — the app sets it when a task is added directly inside a block section"),
     ] = None,
 ) -> dict:
     """Create a task with category, day, priority, size, time and reminders.
@@ -615,7 +662,7 @@ async def create_task(
             data["parentId"] = parent_id
         if day:
             check_day(day)
-            data["day"] = local_today() if day == "today" else day
+            data["day"] = (await user_today()) if day == "today" else day
         if priority is not None:
             if priority == 0:
                 raise MarvinError("priority=0 is not valid when creating — omit the parameter.")
@@ -689,6 +736,27 @@ async def create_task(
         return tool_error(e)
 
 
+DAY_FIX_STAMP_WINDOW_MS = 120_000
+
+
+def day_start_correction(result: Any, day_before: str | None, user_day: str) -> dict | None:
+    """Day Starts At in mark_done (1.9.0): /markDone sets day to the calendar
+    date (verified 2026-12-02; the server does not weigh in the day start).
+    If the server changed day to the calendar date and the user's day is a
+    different one (the clock is before the day start), day is moved to the
+    user's day. Verified 2026-12-02: the points and doneAt stay, and the
+    app's Logbook follows day."""
+    if not isinstance(result, dict):
+        return None
+    new_day = iso_day(result.get("day"))
+    cal = local_today(prof.now_local())
+    if new_day != cal or user_day == cal or day_before == new_day:
+        return None
+    return {"from": new_day, "to": user_day,
+            "reason": "Completed before the account's Day Starts At: the server set the calendar date, the day was "
+                      "moved to the user's day as in the app's setting."}
+
+
 @mcp.tool(annotations=IDEMPOTENT_WRITE)
 async def mark_done(
     item_id: Annotated[str, Field(description="Task ID (NOT a project — mark_project_done closes those)")],
@@ -716,19 +784,24 @@ async def mark_done(
     tracking is stopped and written to task.times. /markDone does not set
     workedOnAt and does not stamp fieldUpdates, which the app does.
     Reward points: /markDone awards the task's rewardPoints automatically,
-    whatever the strategy settings (live-tested 2026-12-01; supersedes the
-    2026-08-19 finding). Do not call claim_reward_points for the same task -
-    that doubles the points. Without rewardPoints the completion awards 0:
+    whatever the strategy settings (live-tested 2026-12-01).
+    claim_reward_points for the same task afterwards does nothing: one award
+    per task (verified twice). Without rewardPoints the completion awards 0:
     the app's rules (default points, frog bonus) are computed only in the
-    app."""
+    app. Day Starts At: /markDone sets day to the calendar date. Before the
+    account's day start (dayStartTime 00:00-06:00) a day the server set is
+    moved to the user's day with one extra /doc/update (day_corrected);
+    points and doneAt stay and the app's Logbook follows day."""
     try:
+        from . import recurrence as rec
+
         c = Chain()
         doc = await read_doc(c, item_id)
         out: dict[str, Any] = {}
         habit_id = doc.get("habitId")
         if habit_id:
             habit = await read_doc(c, habit_id, "read the habit")
-            day = iso_day(doc.get("day")) or local_today()
+            day = iso_day(doc.get("day")) or await user_today()
             if habit.get("recordType") == "number":
                 v = value if value is not None else 1
                 t = now_ms()
@@ -750,11 +823,9 @@ async def mark_done(
                 await c.step("record the habit", lambda: get_client().update_habit(
                     {"habitId": habit_id, "updateDB": True, "time": rep_at, "value": 1}))
                 out["habit"] = {"habit_id": habit_id, "registered_at": rep_at}
-        today = local_today()
+        today = await user_today()
         occ_day = iso_day(doc.get("day"))
         if doc.get("echo") and doc.get("recurringTaskId") and occ_day and occ_day > today:
-            from . import recurrence as rec
-
             gen = await read_doc(c, doc["recurringTaskId"], "read the recurring task")
             n = int(gen.get("echoDays") or 1)
             plus = lambda d: (datetime.strptime(d, "%Y-%m-%d") + timedelta(days=n)).strftime("%Y-%m-%d")
@@ -766,11 +837,21 @@ async def mark_done(
             else:
                 out["echo"] = (f"The next occurrence comes {plus(occ_day)}, counted from the occurrence's day "
                                f"{occ_day} — the app would have counted from today ({plus(today)}).")
+        day_before = iso_day(doc.get("day"))
+        if out.get("echo") and rec.ECHO_EARLY_DONE_MODE == "app":
+            day_before = today
         result = await c.step("mark done", lambda: get_client().mark_done(item_id))
         remember_done(result)
         out["completed"] = result
         if habit_id:
             await c.step("set habitRepAt", lambda: get_client().update_doc(item_id, make_setters({"habitRepAt": rep_at})))
+        fix = day_start_correction(result, day_before, today)
+        if fix:
+            fixed = await c.step("correct the day (Day Starts At)", lambda: get_client().update_doc(
+                item_id, make_setters({"day": fix["to"]})))
+            if isinstance(fixed, dict):
+                out["completed"] = fixed
+            out["day_corrected"] = fix
         removed = await clear_task_reminders(c, doc, item_id, clear_list=False)
         if removed:
             out["reminders_removed"] = removed
@@ -802,8 +883,8 @@ async def unmark_done(
     count): nothing is written — undo the record with record_habit
     undo=true, as the app's undo does. Kudos are not adjusted. The
     task's rewardPoints are taken back by the server (live-tested
-    2026-12-01) - do not call unclaim_reward_points for the same task, that
-    deducts them twice. A permanent 500 = the
+    2026-12-01); unclaim_reward_points afterwards gets 404 "No such entry"
+    (verified twice). A permanent 500 = the
     document does not exist."""
     try:
         c = Chain()
@@ -843,7 +924,14 @@ async def unmark_done(
                 )
         day_now = doc.get("day")
         if day_now and day_now != "unassigned" and not doc.get("recurringTaskId"):
-            stamped = "day" in (doc.get("fieldUpdates") or {})
+            day_stamp = (doc.get("fieldUpdates") or {}).get("day")
+            done_at = doc.get("doneAt")
+            # mark_done's day correction (Day Starts At, 1.9.0) stamps day just
+            # after doneAt; it counts as part of the completion, not as a day
+            # the user set.
+            by_correction = (isinstance(day_stamp, (int, float)) and isinstance(done_at, (int, float))
+                             and 0 <= day_stamp - done_at <= DAY_FIX_STAMP_WINDOW_MS)
+            stamped = day_stamp is not None and not by_correction
             if doc.get("firstScheduled") == "unassigned" and not stamped:
                 # /markDone set the day without a stamp; the app's own undo writes null.
                 fields["day"] = None
@@ -942,11 +1030,15 @@ async def mark_project_done(
             closed.append(kid)
             removed += await clear_task_reminders(c, k, kid, clear_list=False)
         ts = now_ms()
-        day = iso_day(doc.get("day")) or local_today()
+        day = iso_day(doc.get("day")) or await user_today()
         fields = {"done": True, "doneAt": ts, "doneDate": day, "day": day, "workedOnAt": ts}
         result = await c.step("close the project", lambda: get_client().update_doc(project_id, make_setters(fields)))
         out.update({"closed": result, "children_done": closed, "completed_steps": c.completed,
                     "note": "The project no longer shows in get_categories (as in the app)."})
+        if closed and (await user_today()) != local_today(prof.now_local()):
+            out["day_start_note"] = ("Before the account's Day Starts At: the children were checked off with /markDone, "
+                                     "which sets the calendar date on unscheduled children; their day is not corrected "
+                                     "(only mark_done does that).")
         if removed:
             out["reminders_removed"] = removed
         return out
@@ -995,7 +1087,7 @@ async def update_task(
     ] = None,
     reward_points: Annotated[
         float | None,
-        Field(description="Reward points the task AWARDS on completion (coin + points in the list row when the Rewards strategy is on, verified in the app 2026-08-29), 0 removes. mark_done awards the field's points automatically and unmark_done takes them back (live-tested 2026-12-01, even with the Reward Points strategy off) - do not call claim/unclaim_reward_points for the same task, that doubles the points. The app's rules (default points, frog bonus) do not apply through the API, only the field. Do not set together with isReward", ge=0),
+        Field(description="Reward points the task AWARDS on completion (coin + points in the list row with the points strategy on, verified in the app 2026-08-29), 0 removes. mark_done awards the field's points and unmark_done takes them back, whatever the strategies strategies.rewardPoints (Reward Points, app 1.72) and strategies.rewards (Rewards) say (live-tested 2026-12-01). claim/unclaim_reward_points are not needed for the same task: claim after mark_done does nothing and unclaim after unmark_done gets 404 (verified twice). The app's rules (default points, frog bonus) do not apply through the API, only the field", ge=0),
     ] = None,
     daily_section: Annotated[
         str | None,
@@ -1010,7 +1102,7 @@ async def update_task(
     ] = None,
     time_block_section: Annotated[
         str | None,
-        Field(description="Time block ID (from get_today_time_blocks, or time_block_id from create_time_block), '' removes. Shows under the block's section in Today when Time Block Sections is on, the day view is grouped by time block (per device, not synced) and the task is scheduled on the block's day — see create_task"),
+        Field(description="Time block ID (from get_today_time_blocks, or time_block_id from create_time_block), '' removes. Shows under the block's section in Today when the Time Blocking strategy is on, the day view is grouped by time block and the task is scheduled on the block's day, also after the block's end — see create_task"),
     ] = None,
     snooze_until_unix_ms: Annotated[
         int | None,
@@ -1059,7 +1151,7 @@ async def update_task(
             fields["parentId"] = parent_id
         if day is not None:
             check_day(day)
-            fields["day"] = local_today() if day == "today" else day
+            fields["day"] = (await user_today()) if day == "today" else day
         notes: list[str] = []
         if note is not None:
             fields["note"] = protected(note, notes)
@@ -1230,9 +1322,12 @@ async def delete_task(
     deletes all open occurrences and then the recurring task, completed
     occurrences are kept. If the recurring task is already deleted, only
     the occurrence is deleted. If a step fails the response says which were
-    done. THE APP'S VIEW: an open client does not render the deletion —
-    reload the client (F5, restart of the desktop app) before the row is
-    touched; a write from the app on the stale row recreates the document.
+    done. The app's view: the web app (2026-12-01) and the desktop app
+    (2026-12-02) removed the row within seconds without a reload, and it
+    did not come back (verified). Older clients could keep showing the row;
+    then reload before touching it. Occurrence of a recurring task with a
+    reminder (reminderTimes): the occurrence's rt_ server reminders are
+    removed too.
     A recurring task (db RecurringTasks) is deleted with scope 'all', on an
     occurrence or on the recurring task's own id — also before it has any
     occurrences (they are created only when a client opens after the day
@@ -1280,23 +1375,31 @@ async def delete_task(
             targets = {o.get("_id"): o for o in occ if not o.get("done")}
             if not is_gen and not doc.get("done"):
                 targets.setdefault(item_id, doc)
-            with_rem = [d for d in targets.values() if tr.has_reminder_state(d)]
+            rtimes = gen.get("reminderTimes") or []
+            with_rem = [d for d in targets.values()
+                        if tr.has_reminder_state(d) or tr.recurring_reminder_ids(d, rtimes)]
+            removed_all: list[str] = []
             for d in with_rem:
-                await clear_task_reminders(c, d, d["_id"], clear_list=True)
+                removed_all += await clear_task_reminders(
+                    c, d, d["_id"], clear_list=True, extra_ids=tr.recurring_reminder_ids(d, rtimes))
             if with_rem:
                 await c.pause(chainmod.DELETE_SYNC_PAUSE_S)
+                out["reminders_removed"] = removed_all
             for oid in targets:
                 await c.step(f"delete {oid}", lambda oid=oid: get_client().delete_doc(oid))
                 forget_done(oid)
             await c.step("delete the recurring task", lambda: get_client().delete_doc(gen_id))
             invalidate_missed_mode(gen_id)
             out.update({"deleted_occurrences": list(targets), "deleted_recurring_task": gen_id,
-                        "note": "Completed occurrences are kept. An open client shows the deletions only after a reload."})
+                        "note": "Completed occurrences are kept. Current clients remove the rows at once (verified 2026-12-01/02); an older client may show them until it is reloaded."})
             out["completed_steps"] = c.completed
             return out
+        rt_ids: list[str] = []
         if gen_id:
             out["deleted_dates"] = await rct.add_deleted_dates(c, gen_id, gen, [iso_day(doc.get("day"))])
-        removed = await clear_task_reminders(c, doc, item_id, clear_list=True)
+            if not doc.get("done"):
+                rt_ids = tr.recurring_reminder_ids(doc, gen.get("reminderTimes"))
+        removed = await clear_task_reminders(c, doc, item_id, clear_list=True, extra_ids=rt_ids)
         if removed:
             await c.pause(chainmod.DELETE_SYNC_PAUSE_S)
             out["reminders_removed"] = removed
@@ -1304,7 +1407,8 @@ async def delete_task(
         forget_done(item_id)
         out["deleted"] = result
         out["completed_steps"] = c.completed
-        out["note"] = "An open Marvin client shows the task until it is reloaded; do not touch the row before then."
+        out["note"] = ("Current Marvin clients remove the row at once (verified 2026-12-01/02); an older client may "
+                       "show it until it is reloaded - do not touch it before then.")
         if out.get("recurring_task_missing"):
             out["note"] += (" The recurring task no longer exists, so no deletedDates was written and only this"
                             " occurrence was deleted; other occurrences of it are deleted one by one.")
@@ -1322,37 +1426,72 @@ async def delete_task(
 # --------------------------------------------------------------- Reading
 
 
+ROLLOVER_TEXT = {
+    "on": "Rollover on (strategies.rollover): open items with day <= the date.",
+    "off": "Rollover off (strategies.rollover false): only items with day = the date.",
+    "not_set": "The account has no rollover setting (strategies.rollover missing); a new account returned only the exact day (one measurement).",
+    "unknown": "The rollover setting could not be read; the selection is day = the date, or day <= the date with rollover on.",
+}
+
+
+async def day_context() -> dict:
+    """The day start for the response: {'day_start': 'HH:MM'} when it is not midnight."""
+    start = await prof.day_start_minutes()
+    if not start:
+        return {}
+    ctx: dict[str, Any] = {"day_start": prof.day_start_label(start)}
+    if prof.before_day_start(prof.now_local(), start):
+        ctx["day_start_note"] = (f"The clock is before the day start {prof.day_start_label(start)} (Day Starts At): "
+                                 "'today' is the previous calendar day.")
+    return ctx
+
+
 @mcp.tool(annotations=READONLY)
 async def get_today_items(
     date: Annotated[
-        str | None, Field(description="Date YYYY-MM-DD; returns everything open with day <= the date; omit for today (MARVIN_TIMEZONE, else the system timezone)")
+        str | None, Field(description="Date YYYY-MM-DD; omit for today (MARVIN_TIMEZONE, else the system timezone; the account's Day Starts At counted in)")
     ] = None,
     include_hidden: Annotated[
         bool, Field(description="True = include occurrences the app hides (If you miss one)")
     ] = False,
+    include_snoozed: Annotated[
+        bool, Field(description="True = include snoozed tasks (itemSnoozeTime in the future), which the app hides")
+    ] = False,
 ) -> dict:
-    """Get open tasks and projects scheduled today or earlier.
-    Open tasks/projects with day <= the date (default today in the
-    configured timezone, MARVIN_TIMEZONE), not only exactly on the date.
-    Deadline-only items: get_due_items.
-    Filters as the app does: for a recurring task with If you miss one =
-    Keep just one (carry) only the oldest open occurrence is shown, for
-    Only the current one (skip) only the date's own; Keep them all and the
-    account default ('', assumed to be Keep them all) show all. The mode is
+    """Get open tasks and projects for a day (rollover: earlier days too).
+    The selection depends on the account's rollover (strategies.rollover,
+    verified 2026-12-01): on = open items with day <= the date, off = only
+    day = the date. The response says which mode applies (rollover,
+    selection). A time of day does not affect the selection. Deadline-only
+    items: get_due_items. Today = the local calendar day, but before the
+    account's Day Starts At (dayStartTime 00:00-06:00) the previous day;
+    the response shows day_start.
+    Filters as the app does: If you miss one = Keep just one (carry) shows
+    only the oldest open occurrence, Only the current one (skip) only the
+    date's own; Keep them all and the account default show all. The mode is
     read (/doc) only for recurring tasks with an open occurrence before
-    today, cached until local midnight; a mode changed in the app takes
-    effect by the next day at the latest. If the mode cannot be read the
-    occurrences are shown.
-    The response gives hidden_count and which were hidden;
-    include_hidden=true includes all. Habit tasks (field habitId) are
-    listed in habit_task_ids. Recurring occurrences are created the first
-    time a Marvin client opens after the day rolls over; read before that,
-    today's occurrences are missing, and a recurring task created during
-    the day may lack them."""
+    today, cached until local midnight. Snoozed tasks (itemSnoozeTime after
+    now) are returned by the server but hidden by the app (verified
+    2026-12-02): they are counted in snoozed_count and listed under
+    snoozed. hidden_count and include_hidden are about hidden occurrences.
+    Cost: one call, plus one read per hour of rollover and day start
+    (cached). Occurrences exist once a Marvin client has generated them
+    (normally after the day rolls over); read before that, today's
+    occurrences are missing."""
     try:
-        target = date or local_today()
-        items = await get_client().today_items(date)
-        return await filtered_listing(items, target, "today", include_hidden, {"date": target})
+        before = prof.fetches
+        ctx = await day_context()
+        today = await user_today()
+        target = date or today
+        if date:
+            check_iso_date(date, "date")
+        items = await get_client().today_items(target)
+        state = await prof.rollover_state()
+        head = {"date": target, "rollover": state, "selection": ROLLOVER_TEXT[state], **ctx}
+        out = await filtered_listing(items, target, "today", include_hidden, head,
+                                     today=today, include_snoozed=include_snoozed)
+        out["profile_reads"] = prof.fetches - before
+        return out
     except Exception as e:
         return tool_error(e)
 
@@ -1360,23 +1499,30 @@ async def get_today_items(
 @mcp.tool(annotations=READONLY)
 async def get_due_items(
     by: Annotated[
-        str | None, Field(description="Deadline up to and including YYYY-MM-DD; omit for today")
+        str | None, Field(description="Deadline up to and including YYYY-MM-DD; omit for today (Day Starts At counted in)")
     ] = None,
     include_hidden: Annotated[
         bool, Field(description="True = include occurrences the app hides (Keep just one)")
+    ] = False,
+    include_snoozed: Annotated[
+        bool, Field(description="True = include snoozed tasks (itemSnoozeTime in the future)")
     ] = False,
 ) -> dict:
     """Get open tasks and projects with a deadline today or earlier.
     Filters Keep just one (carry) as the app does: only the oldest open
     occurrence per recurring task is shown. Only the current one (skip) is
     not filtered here. The mode is read only for recurring tasks with an
-    open occurrence before today and cached until local midnight; changes
-    made in the app take effect by the next day at the latest. The response
-    gives hidden_count; include_hidden=true includes all."""
+    open occurrence before today and cached until local midnight. Snoozed
+    tasks (itemSnoozeTime after now) are left out by default: counted in
+    snoozed_count and listed under snoozed (the server does not filter,
+    the app hides them). The response gives hidden_count; include_hidden
+    and include_snoozed include all."""
     try:
-        target = by or local_today()
-        items = await get_client().due_items(by)
-        return await filtered_listing(items, target, "due", include_hidden, {"by": target})
+        today = await user_today()
+        target = by or today
+        items = await get_client().due_items(target)
+        return await filtered_listing(items, target, "due", include_hidden, {"by": target},
+                                      today=today, include_snoozed=include_snoozed)
     except Exception as e:
         return tool_error(e)
 
@@ -1385,7 +1531,7 @@ async def get_due_items(
 async def get_done_items(
     date: Annotated[
         str | None,
-        Field(description="Date YYYY-MM-DD on which tasks were completed (configured timezone); omit for today"),
+        Field(description="Date YYYY-MM-DD on which tasks were completed (doneAt within the calendar day, configured timezone); omit for today (Day Starts At counted in)"),
     ] = None,
     lookback_days: Annotated[
         int,
@@ -1395,8 +1541,8 @@ async def get_done_items(
     """Get tasks completed on a given date.
     Tasks completed on a given date (doneAt within that day, configured
     timezone) — regardless of priority and deadline. Built on the
-    UNDOCUMENTED endpoint GET /doneItems?date= (missing from the OpenAPI
-    spec and the wiki; live-tested 2026-08-30, may disappear): it filters
+    endpoint GET /doneItems?date= (documented in the help center since
+    2026-10-04; live-tested 2026-08-30): it filters
     on the task's `day`, not on doneAt. A past `day` is kept on completion
     both in the app and via the API (the app sets day = today only on
     unscheduled and future-dated tasks) — hence the date plus lookback_days
@@ -1411,10 +1557,15 @@ async def get_done_items(
     deletions made in the app show up only once the cache expires. Not covered: a task with a FUTURE day completed via the API
     (it sits under its day). Tasks only — completed projects are not
     listed. Items without doneAt (older data) are excluded and counted in
-    skipped_without_done_at. Sorted by doneAt. Cost: one read call per day
+    skipped_without_done_at. Completion time, not day: the app's Logbook
+    follows day, so a task whose day was moved after completion (in the
+    app, or by mark_done before Day Starts At) shows in the Logbook under
+    its day but here under its completion time (verified 2026-12-02).
+    Without date: today with Day Starts At counted in; the doneAt window is
+    still the calendar day. Sorted by doneAt. Cost: one read call per day
     (~3.1 s each in the queue)."""
     try:
-        target = date or local_today()
+        target = date or await user_today()
         check_iso_date(target, "date")
         key = (target, lookback_days)
         cached = _done_cache.get(key)
@@ -1524,7 +1675,7 @@ async def create_category_or_project(
     ] = None,
     icon: Annotated[
         str | None,
-        Field(description="Icon name with a library prefix, e.g. 'lucide-Rocket' (Lucide, PascalCase) or 'huge-happy' (verified in the app 2026-08-29); the app's picker also allows emoji. Rendered directly on categories; on projects only when Master List → Configure View → 'Show Custom Icon On' includes projects ('Categories & Projects' verified in the app 2026-08-31, 'Just Projects' 2026-09-18; the earlier wording 'projects never render their own icon' was wrong)"),
+        Field(description="Icon name with a library prefix, e.g. 'lucide-Rocket' (Lucide, PascalCase) or 'huge-happy' (verified in the app 2026-08-29); the app's picker also allows emoji. Rendered directly on main categories; on projects only when Master List → Configure View → 'Show Custom Icon On' includes projects ('Categories & Projects' verified in the app 2026-08-31, 'Just Projects' 2026-09-18; the earlier wording 'projects never render their own icon' was wrong. On subcategories the icon shows only with Show Custom Icons On = All Categories; the default Main Categories draws a folder icon (seen in the app 2026-12-01)"),
     ] = None,
     time_estimate_minutes: Annotated[
         int | None,
@@ -1624,7 +1775,7 @@ async def create_category_or_project(
                 data["reviewDate"] = review_date
             if day:
                 check_day(day, allow_unassigned=False)
-                data["day"] = local_today() if day == "today" else day
+                data["day"] = (await user_today()) if day == "today" else day
             if due_date:
                 check_iso_date(due_date, "due_date")
                 data["dueDate"] = due_date
@@ -1683,7 +1834,7 @@ async def update_category_or_project(
     color: Annotated[str | None, Field(description="Color '#rrggbb', '' removes")] = None,
     icon: Annotated[
         str | None,
-        Field(description="Icon name with a library prefix ('lucide-Rocket', 'huge-happy'), '' removes. Rendered directly on categories; on projects only when Master List → Configure View → 'Show Custom Icon On' includes projects ('Categories & Projects' verified in the app 2026-08-31, 'Just Projects' 2026-09-18; the earlier wording 'projects never render their own icon' was wrong)"),
+        Field(description="Icon name with a library prefix ('lucide-Rocket', 'huge-happy'), '' removes. Rendered directly on main categories; on projects only when Master List → Configure View → 'Show Custom Icon On' includes projects ('Categories & Projects' verified in the app 2026-08-31, 'Just Projects' 2026-09-18; the earlier wording 'projects never render their own icon' was wrong. On subcategories the icon shows only with Show Custom Icons On = All Categories; the default Main Categories draws a folder icon (seen in the app 2026-12-01)"),
     ] = None,
     time_estimate_minutes: Annotated[
         int | None,
@@ -1833,7 +1984,7 @@ async def update_category_or_project(
             fields["firstScheduled"] = first_scheduled or None
         if day is not None:
             check_day(day)
-            fields["day"] = local_today() if day == "today" else day
+            fields["day"] = (await user_today()) if day == "today" else day
         if due_date is not None:
             if due_date:
                 check_iso_date(due_date, "due_date")
@@ -2014,9 +2165,10 @@ async def get_today_time_blocks(
     separately from the profile setting plannerSmartLists (key = normalized
     block title)."""
     try:
-        blocks = await get_client().today_time_blocks(date)
+        target = date or await user_today()
+        blocks = await get_client().today_time_blocks(target)
         result: dict[str, Any] = {
-            "date": date or local_today(),
+            "date": target,
             "count": len(blocks),
             "time_blocks": blocks,
         }
@@ -2171,13 +2323,14 @@ async def claim_reward_points(
         str | None, Field(description="Date YYYY-MM-DD; omit for today (server timezone)")
     ] = None,
 ) -> dict:
-    """Award reward points beyond a task's field, or manually.
-    Note: mark_done already awards the task's rewardPoints automatically
-    (live-tested 2026-12-01; supersedes the 2026-08-19 finding) - do NOT call
-    this tool for the same points after mark_done, that doubles them. Use it
-    for points without a task (MANUAL) or beyond the task's rewardPoints
-    field. The app's rules (default points, frog bonus) do not apply through
-    the API. WARNING: a MANUAL award CANNOT be undone through the API
+    """Award reward points manually (MANUAL) or tied to a task.
+    mark_done already awards the task's rewardPoints (live-tested
+    2026-12-01). Marvin keeps one award per task: a claim for the same task
+    after mark_done does nothing (200, balance unchanged; verified twice).
+    Whether a claim before mark_done makes it skip the field is untested.
+    An item_id that does not exist is accepted without an error (verified
+    2026-12-01). The app's rules (default points, frog bonus) do not apply
+    through the API. WARNING: a MANUAL award CANNOT be undone through the API
     (verified live 2026-08-19: unclaim returns 404, negative points are
     rejected with 400). The only compensation is spend_reward_points for the
     same amount (which however inflates the spent statistics) — award MANUAL
@@ -2195,7 +2348,7 @@ async def claim_reward_points(
 async def unclaim_reward_points(
     item_id: Annotated[
         str,
-        Field(description="Task ID whose award should be undone (determines the point amount). 'MANUAL' is NOT supported — see description."),
+        Field(description="Task ID whose award should be undone. The server takes the task's single award entry: after mark_done the field's amount (verified 2026-12-01). 'MANUAL' is NOT supported — see description."),
     ],
     date: Annotated[
         str | None, Field(description="Date YYYY-MM-DD; omit for today (server timezone)")
@@ -2204,8 +2357,9 @@ async def unclaim_reward_points(
     """Undo a reward-point award tied to a task.
     Undoes an award made with claim_reward_points (e.g. after a misclick).
     Not a follow-up to unmark_done: it already takes back the task's
-    rewardPoints (live-tested 2026-12-01), so unclaiming afterwards deducts
-    them twice. Only works for awards tied to a real
+    rewardPoints, and unclaim afterwards gets 404 "No such entry" (verified
+    twice). Unclaim on a completed task takes the field's points and the
+    task stays completed without points (verified 2026-12-01). Only works for awards tied to a real
     task ID: Marvin's server stores no entry for MANUAL awards (verified
     live 2026-08-19, /unclaimRewardPoints responds 404 'No such entry').
     Compensate a MANUAL award with spend_reward_points for the same amount
@@ -2235,16 +2389,22 @@ async def spend_reward_points(
     ] = None,
 ) -> dict:
     """Spend reward points on a reward.
-    Only deducts points from the balance: the app's store (Rewards documents
-    with spent[]) is not touched, so the purchase does not show there.
-    Note (verified live): the API
-    responds 500 Internal Server Error if the balance would go negative —
-    check the balance (get_account_info) before large purchases."""
+    Only deducts points from the balance: the app's store (Rewards
+    documents, where a purchase in the app writes earned[]) is not touched,
+    so the purchase does not show there. If the balance is too low Marvin
+    responds 400 "Not enough reward points" and nothing is deducted
+    (verified 2026-12-01; it used to be 500); the response says so clearly.
+    Check the balance (get_account_info) before large purchases."""
     try:
         profile = await get_client().spend_reward_points(
             points, date or local_today()
         )
         return {"reward_points": reward_summary(profile)}
+    except MarvinError as e:
+        if "responded 400" in str(e) and "not enough" in str(e).lower():
+            return {"error": f"The balance is too low for {points:g} points (Marvin 400 'Not enough reward points'); "
+                             "nothing was deducted. See the balance with get_account_info.", "insufficient_points": True}
+        return tool_error(e)
     except Exception as e:
         return tool_error(e)
 
@@ -2275,12 +2435,76 @@ async def get_labels() -> dict:
         return tool_error(e)
 
 
+MAX_TRACKER_READS = 10
+
+
+def tracker_summary(tracker_id: str, doc: Any) -> dict:
+    """The tracker's latest value: the last pair in history [t0, v0, t1, v1, ...]
+    (verified 2026-12-01: a check-in appends one pair)."""
+    if not isinstance(doc, dict) or "error" in doc:
+        return {"tracker_id": tracker_id, "error": "the tracker could not be read"}
+    hist = doc.get("history") or []
+    out: dict[str, Any] = {"tracker_id": tracker_id, "title": doc.get("title"),
+                           "entries": len(hist) // 2}
+    if len(hist) >= 2 and isinstance(hist[-2], (int, float)):
+        out["latest_value"] = hist[-1]
+        out["latest_at"] = datetime.fromtimestamp(hist[-2] / 1000, TIMEZONE).strftime("%Y-%m-%d %H:%M")
+    for key in ("units", "target", "unit"):
+        if key in doc:
+            out[key] = doc[key]
+    return out
+
+
 @mcp.tool(annotations=READONLY)
-async def get_goals() -> dict:
-    """Get all goals with status and check-in data."""
+async def get_goals(
+    include_trackers: Annotated[
+        bool, Field(description="True (default) = read the goals' trackers and show the latest value; one call per tracker, at most 10")
+    ] = True,
+) -> dict:
+    """Get all goals with status, check-ins and tracker progress.
+    A goal's tracker is named by the key trackerProgress_<trackerId> on the
+    goal (true = the tracker counts toward progress, documented in the data
+    types). With include_trackers each tracker is read with
+    /doc?id=<trackerId> (Full Access Token, verified 2026-12-01) and the
+    response shows its latest value = the last pair in the tracker's
+    history. Cost: one call for the goals plus one per tracker, at most 10
+    (tracker_reads; the rest are listed in trackers_not_read). Tasks are
+    linked to goals with g_in_<goalId> on the task; tasks created through
+    the API get no such link (verified 2026-12-01), and progress from tasks
+    is computed by the app when shown, not on the server."""
     try:
         goals = await get_client().goals()
-        return {"count": len(goals), "goals": goals}
+        goals = goals if isinstance(goals, list) else []
+        out: dict[str, Any] = {"count": len(goals), "goals": goals}
+        if not include_trackers:
+            return out
+        wanted: list[tuple[int, str]] = []
+        for gi, g in enumerate(goals):
+            if not isinstance(g, dict):
+                continue
+            for key, val in g.items():
+                if key.startswith("trackerProgress_") and val:
+                    wanted.append((gi, key.removeprefix("trackerProgress_")))
+        reads = 0
+        seen: dict[str, dict] = {}
+        skipped: list[str] = []
+        for gi, tid in wanted:
+            if tid not in seen:
+                if reads >= MAX_TRACKER_READS:
+                    skipped.append(tid)
+                    continue
+                reads += 1
+                try:
+                    doc = await get_client().get_doc(tid)
+                except (MarvinError, DailyBudgetExceeded, QueueTimeout) as exc:
+                    doc = None
+                    logger.warning("Tracker %s could not be read: %s", tid, type(exc).__name__)
+                seen[tid] = tracker_summary(tid, doc)
+            goals[gi].setdefault("tracker_progress", []).append(seen[tid])
+        out["tracker_reads"] = reads
+        if skipped:
+            out["trackers_not_read"] = sorted(set(skipped))
+        return out
     except Exception as e:
         return tool_error(e)
 
@@ -2431,19 +2655,19 @@ CAPABILITIES: list[tuple[str, list[tuple[str, str, str | None]]]] = [
         ("update_task", "Change title, note, day (moves the clock time's reminder as the app does), clock time, own reminders, size, subtasks (add, check off, rename), deadline, labels, estimate, sections, date fields, backburner, orbit, snooze, time block",
          "recurrence rules (update_recurring_task); completion (mark_done)"),
         ("set_priority", "Priority P1-P3/low (isStarred 3/2/1/-1) and dread/frog 1-4 on a task", None),
-        ("mark_done", "Complete a task; cleans up reminders as the app does; records the habit on habit tasks (with a count: checked off when the target is reached)", "projects (mark_project_done); claim_reward_points for the same points (the task's rewardPoints are awarded automatically, the app's default points and frog bonus are not)"),
+        ("mark_done", "Complete a task; cleans up reminders as the app does; records the habit on habit tasks (with a count: checked off when the target is reached); corrects the day before Day Starts At", "projects (mark_project_done); the app's default points and frog bonus (the task's rewardPoints are awarded automatically; claim afterwards does nothing)"),
         ("mark_project_done", "Close a project in two steps: list open children with a code, then check them off and close the project with the app's fields",
          "sub-projects, habit tasks and occurrences among the children (close them first); workedOnAt on the children (which the app sets); undo (the app); kudos for the project"),
-        ("unmark_done", "Undo a completion and the habit's record (if it is the task's)", "projects (reopened in the app); kudos; unclaim_reward_points for the same points (the task's rewardPoints are taken back automatically); the clock time's reminder is not restored (as in the app); a partial record on an open habit task — use record_habit undo"),
-        ("delete_task", "Delete permanently; clears reminders first; scope=all deletes a recurring task (via an occurrence or its own id) with its open occurrences; projects and categories only without open children", "undo; habit recurrences; projects with open children; the project's notebook (delete_notebook); an open client shows the row until reloaded"),
-        ("get_today_items", "Open items with day <= date; hides occurrences as the app does (If you miss one)", "recurring occurrences before a Marvin client has opened after the day rolled over"),
-        ("get_due_items", "Open items with deadline <= date; hides Keep just one as the app does", None),
-        ("get_done_items", "Tasks completed on a date (doneAt), with lookback", "projects"),
+        ("unmark_done", "Undo a completion and the habit's record (if it is the task's)", "projects (reopened in the app); kudos; unclaim_reward_points afterwards (the task's rewardPoints are taken back automatically, unclaim gets 404); the clock time's reminder is not restored (as in the app); a partial record on an open habit task — use record_habit undo"),
+        ("delete_task", "Delete permanently; clears reminders first; scope=all deletes a recurring task (via an occurrence or its own id) with its open occurrences; projects and categories only without open children", "undo; habit recurrences; projects with open children; the project's notebook (delete_notebook)"),
+        ("get_today_items", "Open items for the date (rollover on: day <= date, off: exact day; the response says which); today with Day Starts At; hides occurrences (If you miss one) and snoozed tasks as the app does", "recurring occurrences before a Marvin client has generated them"),
+        ("get_due_items", "Open items with deadline <= date; hides Keep just one and snoozed tasks as the app does", None),
+        ("get_done_items", "Tasks completed on a date (doneAt, not day), with lookback", "projects; the app's Logbook follows day"),
     ]),
     ("Recurring tasks", [
         ("create_recurring_task", "All eleven types, Create occurrences, If you miss one, hard deadline, start/end, only weekdays, sections, label, priority, size, note, subtasks; After completion with the first occurrence; custom recurrence as RRULE strings only (rules in words are refused)",
-         "occurrences right away (the app creates them at the first client start after the day rolls over); reminder/frog on a recurring task"),
-        ("update_recurring_task", "Rule, window, place, end date, properties; cleanup of occurrences that no longer fit (list, remove with confirm)",
+         "occurrences right away (a client generates them); a reminder on a recurring task (app: the Reminders chip on an occurrence, tab Every ...); frog on a recurring task"),
+        ("update_recurring_task", "Rule, window, place, end date, properties; cleanup of occurrences that no longer fit (list, remove with confirm; edited and time-tracked ones are kept, their reminders removed)",
          "correcting existing occurrences; switching to/from After completion; custom rules in words (RRULE strings only) and cleanup for Only on weekdays"),
     ]),
     ("Notebooks", [
@@ -2464,7 +2688,7 @@ CAPABILITIES: list[tuple[str, list[tuple[str, str, str | None]]]] = [
         ("update_category_or_project", "Labels, color, icon, note (page 1 if a notebook exists), parent, date fields, orbit; projects also day/deadline/priority/frog/size", "day/deadline/priority/frog/size on a category; completing projects (mark_project_done)"),
         ("convert_category_or_project", "Switch type project<->category in place, losslessly", "a category with subcategories -> project"),
         ("get_labels", "All labels with id and group", "creating/editing labels (app)"),
-        ("get_goals", "All goals with status and check-ins", "creating/editing goals (app)"),
+        ("get_goals", "All goals with status, check-ins and tracker progress (latest value, one call per tracker, at most 10)", "creating/editing goals (app); progress from tasks (computed in the app); linking a task to a goal"),
     ]),
     ("Habits", [
         ("list_habits", "All habits as documents: title, settings, history", "creating/editing habits (app)"),
@@ -2481,9 +2705,9 @@ CAPABILITIES: list[tuple[str, list[tuple[str, str, str | None]]]] = [
     ]),
     ("Rewards", [
         ("get_kudos", "Kudos, level, kudosRemaining", "nextMultiplier (only in /me)"),
-        ("claim_reward_points", "Award reward points manually (MANUAL) or beyond the task's field", "undoing a MANUAL award; the points mark_done already awarded (double points)"),
-        ("unclaim_reward_points", "Undo a claim_reward_points award tied to a task", "MANUAL awards; after unmark_done (deducts twice)"),
-        ("spend_reward_points", "Spend reward points (deducts from the balance)", "a negative balance (the server answers 500); the app's store (Rewards, spent[])"),
+        ("claim_reward_points", "Award reward points manually (MANUAL) or tied to a task", "undoing a MANUAL award; extra points on a task mark_done already awarded (one award per task, claim does nothing)"),
+        ("unclaim_reward_points", "Undo an award tied to a task", "MANUAL awards; after unmark_done (the entry is gone, 404)"),
+        ("spend_reward_points", "Spend reward points (deducts from the balance)", "more than the balance (400 Not enough reward points); the app's Reward Shop (Rewards documents)"),
         ("reset_reward_points", "Reset points and history permanently", "undo"),
     ]),
     ("Reminders", [
@@ -2505,11 +2729,12 @@ CAPABILITIES: list[tuple[str, list[tuple[str, str, str | None]]]] = [
 CANNOT_VIA_MCP: list[str] = [
     "Creating or editing labels, goals, habits, smart lists and strategies — the app",
     "Correcting occurrences that already exist after a rule change via the API — the API does not, and neither does saving in the app afterwards; the app's dialog does it on a rule change made there",
-    "Reminder, clock time and frog on recurring tasks, recurring projects, attachments, the archive, day notes, webhooks — not supported",
-    "Reading the app's Rewards (rewards to buy) — no endpoint",
+    "A reminder on a recurring task — set it in the app with the Reminders chip on an occurrence, tab Every ...; the MCP removes an occurrence's reminders when it deletes occurrences",
+    "Clock time and frog on recurring tasks, recurring projects, attachments, the archive, day notes, webhooks — not supported",
+    "Reading or buying in the app's Reward Shop (Rewards) — no list endpoint, /doc needs an id; a purchase in the app deducts points and writes the Rewards document's earned[], spend_reward_points does not touch it",
     "Undoing an API deletion — the app's trash is not reachable",
     "Undoing a MANUAL reward-point award — the server keeps no record",
-    "Section strategies (time block/custom/daily/bonus) show in Today only if the strategy is on AND the day view is grouped by that section (per device)",
+    "Section strategies (time block/custom/daily/bonus) show in Today only if the strategy is on AND the day view is grouped by that section (the grouping is stored in the synced database)",
 ]
 
 NOTE_FORMAT: dict[str, Any] = {

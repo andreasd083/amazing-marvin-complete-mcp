@@ -1,6 +1,6 @@
 [project]
 name = "amazing-marvin-complete-mcp"
-version = "1.8.2"
+version = "1.9.0"
 description = "MCP server for Amazing Marvin with complete public-API coverage (50 tools)"
 readme = "README.md"
 license = { text = "MIT" }

@@ -162,9 +162,38 @@ class MarvinClient:
         if not expect_json or not resp.content:
             return resp.text.strip()
         try:
-            return resp.json()
+            body = resp.json()
         except ValueError:
             return resp.text.strip()
+        self._raise_for_error_body(method, endpoint, body)
+        return body
+
+    def _raise_for_error_body(self, method: str, endpoint: str, body: Any) -> None:
+        """A 2xx response whose body is an object with "error" is an error
+        (1.9.0): /doc/delete answered 200 with CouchDB's
+        {"error": "too_many_requests", "reason": ...} and the document was
+        still there (verified 2026-12-01). too_many_requests is treated as a
+        429 (cool-down via the limiter), any other {error} as MarvinError.
+        Exception: GET /doc with "not_found" (deleted or missing document),
+        which the callers handle themselves."""
+        if not isinstance(body, dict) or "error" not in body:
+            return
+        err = body.get("error")
+        if not isinstance(err, str) or not err:
+            return
+        reason = str(body.get("reason") or "")[:200]
+        if err == "too_many_requests":
+            secs = self._limiter.note_429(None)
+            logger.warning(
+                "Marvin 200 with too_many_requests on %s - all calls paused %.0fs", endpoint, secs
+            )
+            raise MarvinRateLimited(
+                f"Marvin responded 200 with too_many_requests on {endpoint} (treated as 429); "
+                f"all Marvin calls paused {secs:.0f}s."
+            )
+        if method.upper() == "GET" and endpoint == "/doc" and err == "not_found":
+            return
+        raise MarvinError(f"Marvin responded 200 with an error on {endpoint}: {err} {reason}".rstrip())
 
     # ---- Thin endpoint wrappers ----
 
@@ -234,7 +263,7 @@ class MarvinClient:
         )
 
     async def done_items(self, date: str | None = None) -> list:
-        # UNDOCUMENTED endpoint (missing from the OpenAPI spec and the wiki;
+        # Documented in the help center since 2026-10-04 (API changelog;
         # live-tested 2026-08-30): lists completed tasks whose `day` is the
         # date. Filters on day, not doneAt — see get_done_items. The limited
         # API token is sufficient.

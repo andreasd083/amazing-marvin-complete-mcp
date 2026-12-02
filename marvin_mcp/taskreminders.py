@@ -118,5 +118,22 @@ def reminder_ids_of(doc: dict) -> list[str]:
     return [r.get("reminderId") for r in (doc.get("reminders") or []) if isinstance(r, dict) and r.get("reminderId")]
 
 
+def recurring_reminder_ids(occ: dict, reminder_times: list | None) -> list[str]:
+    """Server reminders the app puts on an occurrence when the recurring task
+    has reminderTimes (verified 2026-12-02): reminderId
+    rt_<occurrence id>_<YYYY-MM-DD>_<HHMM>, one per time. Used to clean up
+    also when the occurrence's reminders list is empty; an id that does not
+    exist gives no error in /reminder/delete (verified 2026-12-01)."""
+    oid = occ.get("_id")
+    day = occ.get("day")
+    if not oid or not isinstance(day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        return []
+    out = []
+    for t in reminder_times or []:
+        if isinstance(t, str) and TIME_RE.match(t):
+            out.append(f"rt_{oid}_{day}_{t.replace(':', '')}")
+    return out
+
+
 def has_reminder_state(doc: dict) -> bool:
     return bool(doc.get("reminderTime")) or bool(doc.get("reminders"))

@@ -682,7 +682,7 @@ def occ(day, touched=False, **kw):
 
 
 async def test_update_recurring_rule_change_lists_then_confirm_removes(settings, monkeypatch):
-    monkeypatch.setattr(rct, "datetime", type("D", (), {"now": staticmethod(lambda tz=None: __import__("datetime").datetime(2026, 10, 11, 9, tzinfo=tz))}))
+    monkeypatch.setattr(server, "local_today", lambda now=None: "2026-10-11")
     occs = [occ("2026-10-11"), occ("2026-10-12"), occ("2026-10-13", touched=True), occ("2026-10-10")]
     s = init(settings, rec_routes(GEN, occs))
     out = await rct.update_recurring_task.fn(recurring_task_id="g", repeat="every_x_days", interval=2)
@@ -704,8 +704,14 @@ def test_untouched_definition():
     assert not u(o)
     o = occ("2026-10-12"); o["day"] = "2026-10-13"
     assert not u(o)
-    o = occ("2026-10-12"); o["fieldUpdates"]["note"] = GEN_AT + 30_000
-    assert u(o)  # within 60 s of generation
+    o = occ("2026-10-12"); o["fieldUpdates"]["note"] = GEN_AT + 5_000
+    assert u(o)  # within 10 s of generation (1.9.0)
+    o = occ("2026-10-12"); o["fieldUpdates"]["note"] = GEN_AT + 38_000
+    assert not u(o)  # the app kept an occurrence with a note stamp at +38 s
+    o = occ("2026-10-12"); o["times"] = [GEN_AT + 1, GEN_AT + 2]
+    assert not u(o)  # tracked time is kept
+    o = occ("2026-10-12"); o["duration"] = 7106
+    assert not u(o)
 
 
 def del_routes(gen, occs, doc):

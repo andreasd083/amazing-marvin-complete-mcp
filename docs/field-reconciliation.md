@@ -357,3 +357,35 @@ The app's public What's New ends at 1.67.1; no newer app version was known
 | `unmark_done` and `day` | clears `day` only when `firstScheduled` is "unassigned", `fieldUpdates.day` is missing and the task is not an occurrence; otherwise the day stays | rule derived; the full chain (never a day → `mark_done` → `unmark_done`) untested |
 | `unmark_done` and `doneAt` | still cleared, although the app's undo leaves the field — a deliberate deviation | read; the effect in the app untested |
 | The rate limiter | creates (`/addTask`, `/addProject`, `/addEvent`, `/doc/create`) are spaced 1.1 s, everything else 3.1 s, per the documentation's "No bursts faster than 1 request every 3 seconds". The spacing is set by the kind of the upcoming call: only a create after the previous call gets 1.1 s (an earlier version keyed it on the previous call, so a `/doc/update` went out 1.1 s after an `/addTask`) | read (Getting started, the log and the code) |
+
+## 1.9.0 — test-account findings (2026-12-01/02)
+
+Measured against a Marvin test account (web app 1.71.4, plus the Android
+and Windows apps on 2026-12-02). One measurement per step unless stated.
+
+| Field or behavior | Finding | Level |
+|---|---|---|
+| `dayStartTime` (ProfileItems) | `val` "HH:MM"; the app offers Midnight and 1-6 AM. The document is created the first time the value is changed. The server ignores it: `/markDone` at 01:00 with a 03:00 start set `day` to the calendar date. 1.9.0 counts "today" as the previous day before the start (00:00-06:00 accepted) and `mark_done` moves a server-set day back | read (field, server); the app's own counting inferred |
+| Day moved after completion | moving `day` with `/doc/update` after `/markDone` keeps `doneAt` and the points; the app's Logbook follows `day`, `get_done_items` follows `doneAt` | read |
+| `strategies.rollover` (ProfileItems) | `true`: `/todayItems?date=X` returns open items with `day` <= X; missing or off: only X. `get_today_items` reports the mode | read, one measurement per mode |
+| `rtSettings.createAhead` (ProfileItems) | `"perType"` when "Create occurrences ahead of time" is on; per-type values are stored only once changed. Seen per type: Daily and Every 1 day 15, X times/week and Every X days (N >= 2) 30, After completion no window; Monthly seen both as 30 and as "next one only" (two dialogs, unresolved) | read (key), seen in the app (values) |
+| `rtSettings.missedMode` | `"carry"` = Keep just one | read (key), seen in the app (label) |
+| `reminderTimes` (RecurringTasks) | filled by the Reminders chip on an occurrence, tab "Every ..."; the recurring-task dialog has no reminder setting | read |
+| `reminders` on an occurrence | `[{reminderId, time}]` with `reminderId` = `rt_<occurrence id>_<YYYY-MM-DD>_<HHMM>` and `time` in epoch seconds, plus a server reminder of type M with the same id. Removing the reminder in the app clears all three. 1.9.0 removes an occurrence's server reminders when it deletes the occurrence | read (shape), live-tested 2026-12-02 (deletion) |
+| `itemSnoozeTime` | epoch ms; "Snooze 2h" in the Windows app set it (and wrote `dueDate: null` in the same save). The app hides the task in Today, My To-dos and the category view; `/todayItems` still returns it | read (API), seen in the app |
+| `strategies.snooze` | the Snooze strategy; when off, Snooze is missing from the right-click menu | read (key), inferred (menu) |
+| `mobileSettings.*` (ProfileItems) | the Android app writes ~33 default documents on first start; the Windows app writes `reminderActionsBackfilled` and `swipeAutoAddsBackfilled2`. Two installations creating such defaults before syncing is a likely source of CouchDB conflicts | read (documents), inferred (conflicts) |
+| `trackerProgress_<id>` and tracker `history` | the goal's key names the tracker; `history` is a flat `[t0, v0, t1, v1, ...]`, one pair per check-in; readable with `/doc?id=`. `get_goals` shows the latest pair | read |
+| `g_in_<goalId>` | tasks created through the API in a goal's category get no goal link; `/markDone` on a linked task does not change the goal document | read |
+| `strategies.rewardTasks` | Reward Tasks: `isReward` rows get a rainbow background; "Make reward" sets `isReward: true`, `rewardId: null`, `rewardPoints: 0` | read/seen in the app |
+| `strategies.timeBlocking`, `listViewSettings.dailyTasks.groupBy` | the Time Blocking strategy (1.71.4) and the day view's grouping `"timeBlockSection"`, stored in the synced database; the section also shows after the block's end | read/seen in the app |
+| `strategySettings.categoryIcons.iconMode` | `"mainCategories"` (default) draws a folder icon on subcategories; All Categories shows the custom icon | read/seen in the app |
+| Reward points | one award per task: claim after `/markDone` changes nothing, unclaim takes the field's amount, unclaim after unmark gets 404. `/spendRewardPoints` over the balance: 400 "Not enough reward points" | read twice |
+| 200 with `{error}` | `/doc/delete` answered 200 with `{"error":"too_many_requests","reason":...}` and the document remained. 1.9.0 treats a 2xx body with `error` as an error (`too_many_requests` as 429), except `GET /doc` with `not_found` (`reason` `deleted` or `missing`, both seen) | read (the case); other write endpoints unit-tested only |
+| `/reminder/delete` with an unknown id | 200 "OK" | read |
+| Echo occurrences | the server creates the next After completion occurrence inside `/markDone` (32-hex id, `echoedAt`, no `generatedAt`, real `createdAt`), also with all clients closed | read |
+| Untouched occurrences | the app kept occurrences whose title or note was stamped 38-62 s after `generatedAt` when the window was lowered; 1.9.0 lowers the grace period to 10 s and keeps occurrences with tracked time (the app's text: "Ones you edited or tracked time on stay") | read (app behavior), seen (text) |
+| API deletions in open clients | the web app (2026-12-01) and the desktop app (2026-12-02) removed an API-deleted row within seconds and it did not come back | read/seen in the app |
+| `/addTask` with a repeat in the title | "water daily" is stored verbatim; no recurring task is created | read |
+| `/categories` | leaves out completed projects | read |
+| `unmark_done` and `day`, full chain | never a day → `mark_done` → `unmark_done` gives `day` "unassigned" with stamps on done, doneAt and day; with Day Starts At the day stamp written by `mark_done`'s correction (within 2 min of `doneAt`) does not count as a user-set day | read (the chain); the correction case unit-tested |
