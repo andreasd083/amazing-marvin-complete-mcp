@@ -3,7 +3,7 @@
 Release notes for earlier versions are on the
 [GitHub releases page](https://github.com/andreasd083/amazing-marvin-complete-mcp/releases).
 
-## 1.9.0 (unreleased)
+## 1.9.0 (2026-12-02)
 
 Tested against a Marvin test account (web app 1.71.4, Android and Windows
 apps) on 2026-12-01 and 2026-12-02.
@@ -20,6 +20,9 @@ apps) on 2026-12-01 and 2026-12-02.
   moves a day the server set to the calendar date back to the user's day
   (`day_corrected`; one extra write); points and `doneAt` stay. The rate
   limiter's daily counter is unchanged.
+  Verification level: the tool logic is unit-tested and the `day` move was
+  live-tested; that the Marvin app itself counts 00:00 until the day start
+  as the previous day is inferred from the setting, not yet observed.
 - `get_goals` shows tracker progress: the latest value of each goal's
   tracker (`tracker_progress`, one call per tracker, at most 10,
   `tracker_reads`). New parameter `include_trackers`.
