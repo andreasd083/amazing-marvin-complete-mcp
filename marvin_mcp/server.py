@@ -1557,8 +1557,9 @@ async def get_done_items(
     Tasks completed on a given date (doneAt within that day, configured
     timezone) — regardless of priority and deadline. Built on the
     endpoint GET /doneItems?date= (documented in the help center since
-    2026-10-04; live-tested 2026-08-30): it filters
-    on the task's `day`, not on doneAt. A past `day` is kept on completion
+    2026-10-04; live-tested 2026-08-30): the endpoint filters
+    on the task's `day`, not on doneAt; this tool filters on doneAt itself,
+    midnight to midnight. A past `day` is kept on completion
     both in the app and via the API (the app sets day = today only on
     unscheduled and future-dated tasks) — hence the date plus lookback_days
     earlier are fetched and everything is filtered on doneAt.
