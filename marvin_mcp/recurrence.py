@@ -195,7 +195,18 @@ def has_tracked_time(occ: dict) -> bool:
     return bool(times) or (isinstance(duration, (int, float)) and duration > 0)
 
 
-def occurrence_untouched(occ: dict) -> bool:
+# A stamp on `reminders` alone counts as untouched when the occurrence's
+# reminders match the recurring task's reminderTimes (the app stamps
+# `reminders` on every occurrence when a reminder is set on the whole
+# recurring task, verified 2026-12-02).
+def reminders_match_rule(occ: dict, reminder_times: list | None) -> bool:
+    from .taskreminders import recurring_reminder_ids
+
+    have = {r.get("reminderId") for r in (occ.get("reminders") or []) if isinstance(r, dict)}
+    return have == set(recurring_reminder_ids(occ, reminder_times))
+
+
+def occurrence_untouched(occ: dict, reminder_times: list | None = None) -> bool:
     gen_at = occ.get("generatedAt")
     if not isinstance(gen_at, (int, float)):
         return False
@@ -206,8 +217,9 @@ def occurrence_untouched(occ: dict) -> bool:
     if has_tracked_time(occ):
         return False
     limit = gen_at + UNTOUCHED_GRACE_MS
+    ignore_reminders = reminders_match_rule(occ, reminder_times)
     for key, stamp in (occ.get("fieldUpdates") or {}).items():
-        if key in UNTOUCHED_IGNORED_STAMPS:
+        if key in UNTOUCHED_IGNORED_STAMPS or (key == "reminders" and ignore_reminders):
             continue
         if isinstance(stamp, (int, float)) and stamp > limit:
             return False
@@ -238,7 +250,7 @@ def cleanup_plan(gen: dict, occurrences: list[dict], today: date) -> dict:
         if d < today:
             keep.append({**row, "reason": "before today"})
             continue
-        if not occurrence_untouched(occ):
+        if not occurrence_untouched(occ, gen.get("reminderTimes")):
             keep.append({**row, "reason": "changed (stamped after generation, moved day, tracked time or missing generatedAt)"})
             continue
         if not ok:

@@ -300,7 +300,8 @@ Everything below was verified against the live API (2026-08-19 through
 - `/doc/delete` responded 200 even for IDs that never existed or were
   already deleted (live-tested 2026-08-29). **On 2026-12-02 it answered 404
   "Item not found"** for an ID that never existed (one measurement), so it
-  is no longer idempotent. `/markDone` on the
+  is no longer idempotent. Since 1.9.0 the tools count a 404 as already
+  deleted (`already_absent` in the response) and the chain goes on. `/markDone` on the
   other hand gives a proper 404 for a missing ID and 400 for an already
   completed task — three endpoints, three different answers to "does not
   exist" (live-tested 2026-08-29).

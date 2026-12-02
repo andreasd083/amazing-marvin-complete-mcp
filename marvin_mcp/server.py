@@ -529,6 +529,11 @@ async def filtered_listing(items: list, target: str, kind: str, include_hidden: 
     return out
 
 
+def is_absent(result: Any) -> bool:
+    """delete_doc got a 404 and counts the document as already deleted."""
+    return isinstance(result, dict) and result.get("already_absent") is True
+
+
 def tool_error(exc: Exception) -> dict:
     if isinstance(exc, ChainError):
         return exc.as_dict()
@@ -1327,7 +1332,8 @@ async def delete_task(
     did not come back (verified). Older clients could keep showing the row;
     then reload before touching it. Occurrence of a recurring task with a
     reminder (reminderTimes): the occurrence's rt_ server reminders are
-    removed too.
+    removed too. A 404 on deletion counts as already deleted
+    (already_absent) and the chain goes on.
     A recurring task (db RecurringTasks) is deleted with scope 'all', on an
     occurrence or on the recurring task's own id — also before it has any
     occurrences (they are created only when a client opens after the day
@@ -1373,6 +1379,7 @@ async def delete_task(
         if gen_id and scope == "all":
             occ = await c.step("read the occurrences", lambda: rct._occurrences({**gen, "_id": gen_id}))
             targets = {o.get("_id"): o for o in occ if not o.get("done")}
+            absent: list[str] = []
             if not is_gen and not doc.get("done"):
                 targets.setdefault(item_id, doc)
             rtimes = gen.get("reminderTimes") or []
@@ -1386,10 +1393,16 @@ async def delete_task(
                 await c.pause(chainmod.DELETE_SYNC_PAUSE_S)
                 out["reminders_removed"] = removed_all
             for oid in targets:
-                await c.step(f"delete {oid}", lambda oid=oid: get_client().delete_doc(oid))
+                res = await c.step(f"delete {oid}", lambda oid=oid: get_client().delete_doc(oid))
+                if is_absent(res):
+                    absent.append(oid)
                 forget_done(oid)
-            await c.step("delete the recurring task", lambda: get_client().delete_doc(gen_id))
+            res = await c.step("delete the recurring task", lambda: get_client().delete_doc(gen_id))
+            if is_absent(res):
+                absent.append(gen_id)
             invalidate_missed_mode(gen_id)
+            if absent:
+                out["already_absent"] = absent
             out.update({"deleted_occurrences": list(targets), "deleted_recurring_task": gen_id,
                         "note": "Completed occurrences are kept. Current clients remove the rows at once (verified 2026-12-01/02); an older client may show them until it is reloaded."})
             out["completed_steps"] = c.completed
@@ -1406,6 +1419,8 @@ async def delete_task(
         result = await c.step("delete", lambda: get_client().delete_doc(item_id))
         forget_done(item_id)
         out["deleted"] = result
+        if is_absent(result):
+            out["already_absent"] = True
         out["completed_steps"] = c.completed
         out["note"] = ("Current Marvin clients remove the row at once (verified 2026-12-01/02); an older client may "
                        "show it until it is reloaded - do not touch it before then.")
@@ -1562,7 +1577,7 @@ async def get_done_items(
     app, or by mark_done before Day Starts At) shows in the Logbook under
     its day but here under its completion time (verified 2026-12-02).
     Without date: today with Day Starts At counted in; the doneAt window is
-    still the calendar day. Sorted by doneAt. Cost: one read call per day
+    still the calendar day, midnight to midnight. Sorted by doneAt. Cost: one read call per day
     (~3.1 s each in the queue)."""
     try:
         target = date or await user_today()

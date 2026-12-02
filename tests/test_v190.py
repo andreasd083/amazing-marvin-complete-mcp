@@ -438,3 +438,84 @@ def test_recurring_reminder_ids_shape():
     assert f({"_id": "2026-12-03_x", "day": "2026-12-03"}, ["21:00"]) == ["rt_2026-12-03_x_2026-12-03_2100"]
     assert f({"_id": "x", "day": "unassigned"}, ["21:00"]) == []
     assert f({"_id": "x", "day": "2026-12-03"}, ["9:00", None]) == []
+
+
+# ------------------------------------------------------------ 404 on deletion, reminders-only stamps
+
+
+async def test_delete_doc_404_is_already_absent(settings):
+    c, _ = client_with(lambda r: httpx.Response(404, text="Item not found"), settings)
+    assert await c.delete_doc("gone") == {"_id": "gone", "already_absent": True}
+
+
+async def test_delete_doc_500_still_raises(settings):
+    c, _ = client_with(lambda r: httpx.Response(500, text="boom"), settings)
+    with pytest.raises(MarvinError):
+        await c.delete_doc("x")
+
+
+def absent_handler(doc_routes, missing):
+    calls = []
+
+    def handler(request):
+        path = request.url.path.removeprefix("/api")
+        body = json.loads(request.content) if request.content else {}
+        calls.append((request.method, path, body))
+        if path == "/doc/delete" and body.get("itemId") in missing:
+            return httpx.Response(404, text="Item not found")
+        return httpx.Response(200, json=doc_routes(request.method, path, dict(request.url.params), body))
+    return handler, calls
+
+
+async def test_delete_task_404_counts_as_deleted(settings):
+    doc = {"_id": "t1", "db": "Tasks", "title": "x"}
+    handler, calls = absent_handler(lambda m, p, q, b: doc if p == "/doc" else {"ok": True}, {"t1"})
+    server.init(settings, transport=RecordingTransport(handler=handler))
+    out = await server.delete_task.fn(item_id="t1")
+    assert "error" not in out and out["already_absent"] is True
+
+
+async def test_delete_task_all_continues_past_404(settings):
+    gen = {"_id": "g", "db": "RecurringTasks", "recurringType": "task", "parentId": "P"}
+    occs = [occ("2026-12-03"), occ("2026-12-04")]
+
+    def routes(m, p, q, b):
+        if p == "/doc":
+            return gen
+        if p == "/children":
+            return occs
+        return {"ok": True}
+
+    handler, calls = absent_handler(routes, {"2026-12-03_g"})
+    server.init(settings, transport=RecordingTransport(handler=handler))
+    out = await server.delete_task.fn(item_id="g", scope="all")
+    assert "error" not in out
+    assert out["already_absent"] == ["2026-12-03_g"]
+    deleted = [b["itemId"] for m, p, b in calls if p == "/doc/delete"]
+    assert deleted == ["2026-12-03_g", "2026-12-04_g", "g"]
+
+
+def test_reminders_only_stamp_matching_rule_is_untouched():
+    from marvin_mcp.recurrence import occurrence_untouched as u
+    o = occ("2026-10-12", reminders=[{"reminderId": "rt_2026-10-12_g_2026-10-12_2100", "time": 1}])
+    o["fieldUpdates"]["reminders"] = GEN_AT + 99_000_000
+    assert u(o, ["21:00"])
+    assert not u(o, [])  # the reminders do not match the rule
+    assert not u(o, ["07:00"])
+    o["fieldUpdates"]["title"] = GEN_AT + 99_000_000
+    assert not u(o, ["21:00"])  # another late stamp still counts
+    o2 = occ("2026-10-12", reminders=[])
+    o2["fieldUpdates"]["reminders"] = GEN_AT + 99_000_000
+    assert u(o2, [])  # reminder removed on the whole recurring task: [] matches []
+
+
+async def test_cleanup_removes_reminder_stamped_occurrence(settings, monkeypatch):
+    monkeypatch.setattr(server, "local_today", lambda now=None: "2026-10-11")
+    gen = {**GEN, "reminderTimes": ["21:00"]}
+    o14 = occ("2026-10-14", reminders=[{"reminderId": "rt_2026-10-14_g_2026-10-14_2100", "time": 1}])
+    o14["fieldUpdates"]["reminders"] = GEN_AT + 99_000_000
+    s = init(settings, rec_routes(gen, [occ("2026-10-12"), o14]))
+    out = await rct.update_recurring_task.fn(recurring_task_id="g", repeat="every_x_days", interval=3, confirm=True)
+    assert out["cleanup"]["removed"] == ["2026-10-14_g"]
+    ids = s.calls("/reminder/delete")[0][2]["reminderIds"]
+    assert "rt_2026-10-14_g_2026-10-14_2100" in ids

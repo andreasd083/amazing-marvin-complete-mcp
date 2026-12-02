@@ -318,7 +318,9 @@ async def update_recurring_task(
     and Only on weekdays are listed only. "Untouched" = no stamp more than
     10 s after generatedAt (except masterRank, dueDate, updatedAt), the day
     unchanged and no tracked time (times/duration), as the app's "Ones you
-    edited or tracked time on stay" (verified 2026-12-01/02). Removed
+    edited or tracked time on stay" (verified 2026-12-01/02). A stamp on
+    reminders alone counts as untouched when the reminders match the
+    recurring task's reminderTimes. Removed
     occurrences' reminders (the reminders list and rt_ entries from
     reminderTimes) are deleted on the server. New occurrences follow a rule
     and properties changed via the API, counted from the start day.
@@ -405,7 +407,9 @@ async def update_recurring_task(
                     await c.pause(chainmod.DELETE_SYNC_PAUSE_S)
                 for item in plan["remove"]:
                     oid = item["id"]
-                    await c.step(f"delete {oid}", lambda oid=oid: get_client().delete_doc(oid))
+                    res = await c.step(f"delete {oid}", lambda oid=oid: get_client().delete_doc(oid))
+                    if isinstance(res, dict) and res.get("already_absent"):
+                        out["cleanup"].setdefault("already_absent", []).append(oid)
                 out["cleanup"]["removed"] = [i["id"] for i in plan["remove"]]
                 notes.append("Current clients remove the rows at once (verified 2026-12-01/02); an older client may show them until it reloads.")
             elif plan["remove"]:

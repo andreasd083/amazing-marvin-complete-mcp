@@ -44,6 +44,8 @@ CREATE_ENDPOINTS = frozenset({"/addTask", "/addProject", "/addEvent", "/doc/crea
 class MarvinError(Exception):
     """Error from Marvin's API, with no sensitive details."""
 
+    status: int | None = None
+
 
 class MarvinRateLimited(MarvinError):
     """Marvin responded 429 — the limiter has entered its cool-down."""
@@ -160,9 +162,11 @@ class MarvinClient:
         if resp.status_code >= 400:
             # The response body can contain useful error info but never tokens.
             body = resp.text[:300]
-            raise MarvinError(
+            err = MarvinError(
                 f"Marvin responded {resp.status_code} on {endpoint}: {body}"
             )
+            err.status = resp.status_code
+            raise err
         if not expect_json or not resp.content:
             return resp.text.strip()
         try:
@@ -251,7 +255,16 @@ class MarvinClient:
         return await self.request("POST", "/doc/create", json=doc)
 
     async def delete_doc(self, item_id: str) -> Any:
-        return await self.request("POST", "/doc/delete", json={"itemId": item_id})
+        """A 404 "Item not found" counts as already deleted: /doc/delete
+        answers 404 for an id that does not exist (verified 2026-12-02; it
+        answered 200 on 2026-08-29), and chains with several deletions must
+        not stop on it."""
+        try:
+            return await self.request("POST", "/doc/delete", json={"itemId": item_id})
+        except MarvinError as exc:
+            if exc.status == 404:
+                return {"_id": item_id, "already_absent": True}
+            raise
 
     async def notebooks(self) -> list:
         # Notebooks require the Full Access token.

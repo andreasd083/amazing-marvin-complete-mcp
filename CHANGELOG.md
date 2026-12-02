@@ -41,6 +41,12 @@ apps) on 2026-12-01 and 2026-12-02.
   any field (other than masterRank, dueDate, updatedAt) was stamped more
   than 10 s after it was generated (was 60 s), and keeps occurrences with
   tracked time, as the app does.
+- Deleting counts a 404 from `/doc/delete` (now returned for an id that
+  does not exist) as already deleted (`already_absent`); chains go on.
+- The cleanup counts an occurrence whose only late stamp is `reminders`
+  as untouched when its reminders match the recurring task's
+  `reminderTimes` (the app stamps them on every occurrence when a reminder
+  is set on the whole recurring task).
 - `spend_reward_points` over the balance returns a clear error (Marvin now
   answers 400 "Not enough reward points", not 500).
 
