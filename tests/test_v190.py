@@ -143,7 +143,7 @@ async def test_read_profile_item_caches_value_and_absence(settings, real_profile
     assert seen == ["dayStartTime", "strategies.rollover"]
 
 
-async def test_read_profile_item_failure_falls_back_and_is_not_cached(settings, real_profile_reads):
+async def test_read_profile_item_failure_falls_back_and_is_cached_briefly(settings, real_profile_reads, monkeypatch):
     seen = []
 
     def handler(request):
@@ -154,7 +154,24 @@ async def test_read_profile_item_failure_falls_back_and_is_not_cached(settings, 
     assert await profile.day_start_minutes() == 0
     assert await profile.rollover_state() == "unknown"
     assert await profile.day_start_minutes() == 0
-    assert len(seen) == 3
+    assert await profile.rollover_state() == "unknown"
+    assert len(seen) == 2
+    monkeypatch.setattr(profile, "FAILURE_TTL_S", -1)
+    profile.reset()
+    await profile.day_start_minutes()
+    await profile.day_start_minutes()
+    assert len(seen) == 4
+
+
+async def test_no_full_access_token_makes_no_profile_reads(tmp_path, real_profile_reads):
+    from marvin_mcp.config import Settings
+
+    s = Settings(api_token="testapitoken", full_access_token=None, mcp_auth_token="x", state_dir=tmp_path)
+    t = RecordingTransport(handler=lambda r: httpx.Response(200, json=[]))
+    server.init(s, transport=t)
+    out = await server.get_today_items.fn()
+    assert len(t.requests) == 1 and t.requests[0].url.path.endswith("/todayItems")
+    assert out["rollover"] == "unknown" and out["profile_reads"] == 0
 
 
 async def test_user_today_without_setting_is_calendar_day(settings, monkeypatch):

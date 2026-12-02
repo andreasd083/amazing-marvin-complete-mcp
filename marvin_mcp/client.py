@@ -90,6 +90,10 @@ class MarvinClient:
     def limiter(self) -> RateLimiter:
         return self._limiter
 
+    @property
+    def has_full_access(self) -> bool:
+        return bool(self._settings.full_access_token)
+
     def _headers_for(self, endpoint: str, *, force_full_access: bool = False) -> dict:
         needs_full = force_full_access or endpoint in FULL_ACCESS_ENDPOINTS
         if needs_full:

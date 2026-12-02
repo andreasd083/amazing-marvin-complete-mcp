@@ -297,8 +297,10 @@ Everything below was verified against the live API (2026-08-19 through
   validate dates (strict YYYY-MM-DD, year 2000-2100), titles and numeric
   ranges client-side; references are not validated (orphan risk documented
   in the descriptions).
-- `/doc/delete` responds 200 even for IDs that never existed or are already
-  deleted — idempotent, no 404 (unlike `/doc/update`). `/markDone` on the
+- `/doc/delete` responded 200 even for IDs that never existed or were
+  already deleted (live-tested 2026-08-29). **On 2026-12-02 it answered 404
+  "Item not found"** for an ID that never existed (one measurement), so it
+  is no longer idempotent. `/markDone` on the
   other hand gives a proper 404 for a missing ID and 400 for an already
   completed task — three endpoints, three different answers to "does not
   exist" (live-tested 2026-08-29).

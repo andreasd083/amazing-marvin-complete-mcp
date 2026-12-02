@@ -4,14 +4,14 @@
 #
 #   docker pull ghcr.io/andreasd083/amazing-marvin-complete-mcp:<version>
 #
-# Tags: the full version (1.9.0), major.minor (1.9) and latest.
+# Tags: the full version (1.9.0), major.minor (1.9) and latest (added by
+# type=semver for releases that are not prereleases).
 name: Docker image
 
 on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -49,7 +49,6 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
           labels: |
             org.opencontainers.image.title=amazing-marvin-complete-mcp
             org.opencontainers.image.description=MCP server for the Amazing Marvin API (HTTP mode)

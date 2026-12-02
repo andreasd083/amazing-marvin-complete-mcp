@@ -15,7 +15,8 @@ Two settings change what "today" and the day list mean:
 
 Both are read with /doc?id=<key> and cached for an hour, also when the
 document is missing. A read error gives the default (midnight, rollover
-unknown) and is not cached. The rate limiter's daily counter does NOT follow
+unknown) and is cached for five minutes. Without a Full Access Token no call
+is made. The rate limiter's daily counter does NOT follow
 the day start (ratelimit._today).
 """
 
@@ -32,11 +33,12 @@ from .config import TIMEZONE
 logger = logging.getLogger(__name__)
 
 PROFILE_TTL_S = 60 * 60
+FAILURE_TTL_S = 5 * 60
 DAY_START_MAX_MIN = 6 * 60
 _HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
-# key -> (expires monotonic, value, document existed)
-_cache: dict[str, tuple[float, Any, bool]] = {}
+# key -> (expires monotonic, value, document existed, succeeded)
+_cache: dict[str, tuple[float, Any, bool, bool]] = {}
 # Number of actual /doc reads (reported in the responses).
 fetches = 0
 
@@ -58,17 +60,22 @@ async def read_profile_item(key: str) -> tuple[Any, bool, bool]:
 
     hit = _cache.get(key)
     if hit and hit[0] > time.monotonic():
-        return hit[1], hit[2], True
+        return hit[1], hit[2], hit[3]
+    client = get_client()
+    if not client.has_full_access:
+        # /doc needs the Full Access Token: without it no call, the default applies.
+        return None, False, False
     global fetches
     fetches += 1
     try:
-        doc = await get_client().get_doc(key)
+        doc = await client.get_doc(key)
     except (MarvinError, DailyBudgetExceeded, QueueTimeout) as exc:
         logger.warning("ProfileItems %s could not be read: %s", key, type(exc).__name__)
+        _cache[key] = (time.monotonic() + FAILURE_TTL_S, None, False, False)
         return None, False, False
     exists = isinstance(doc, dict) and bool(doc) and "error" not in doc
     val = doc.get("val") if exists else None
-    _cache[key] = (time.monotonic() + PROFILE_TTL_S, val, exists)
+    _cache[key] = (time.monotonic() + PROFILE_TTL_S, val, exists, True)
     return val, exists, True
 
 
