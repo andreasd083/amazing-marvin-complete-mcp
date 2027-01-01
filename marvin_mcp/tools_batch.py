@@ -96,11 +96,14 @@ async def create_tasks(
     says per row: created, existed (already there from an earlier attempt
     today), failed or not_tried. If the call is interrupted or rows are
     left: run exactly the same call again, and only what is missing is
-    created. The same row on the same day (MARVIN_TIMEZONE) counts as the
-    same task, also if it has been completed since: see now. Two equal rows
-    in one call give two tasks. Clock time, reminders, subtasks, size and
-    other fields: create_task or update_task. Show the user the list before
-    a larger batch."""
+    created. The same row on the same day counts as the same task, also if it
+    has been completed since (see now); a task that was deleted is created
+    again. The day changes at midnight in MARVIN_TIMEZONE, Day Starts At not
+    counted in: after that the same call gives duplicates, so read the list
+    first and send only what is missing. Two equal rows in one call give
+    two tasks. Clock time, reminders, subtasks, size and
+    other fields: create_task or update_task. Show the user the list first
+    when there are more than 10."""
     try:
         rows, errors, notes = [], [], {}
         for i, row in enumerate(tasks, 1):

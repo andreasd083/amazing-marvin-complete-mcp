@@ -86,9 +86,11 @@ respect they deserve.
 
 `get_today_items`, `get_due_items`, `get_done_items`, `get_children`,
 `get_categories`, `list_habits`, `get_habit`, `get_goals` and `get_reminders`
-leave out empty values and fields that only Marvin's own clients use. A
-missing field is empty, 0 or false. Pass `raw=true` for Marvin's full
-response, as before 1.10.0. Which fields are left out, and why, is in
+leave out values that are empty, 0 or false, and fields that only Marvin's own
+clients use, whatever their value (for example `recurring`; an occurrence is
+recognized by `recurringTaskId`). Pass `raw=true` for Marvin's full response,
+as before 1.10.0. For calendar-synced tasks it can contain the calendar
+account's email address (`calData`). Which fields are left out, and why, is in
 [docs/field-reconciliation.md](docs/field-reconciliation.md).
 
 ## Getting your Marvin tokens
@@ -336,8 +338,10 @@ Everything below was verified against the live API (2026-08-19 through
   them — and orphans never show up under `unassigned` (live-tested
   2026-08-29). `/todayItems?date=X` returns all open items with `day` <= X
   when the account's rollover is on (`strategies.rollover`), otherwise only
-  day X (verified 2026-12-01, one measurement per mode); `get_today_items`
-  reads the setting (cached for an hour) and says which mode applies.
+  day X (verified 2026-12-01, one measurement per mode). On 2027-01-01 older
+  items came back although the setting had been `false` for four hours; why
+  is not known. `get_today_items` reads the setting (cached for an hour) and
+  says when the list does not match it.
   Snoozed tasks (`itemSnoozeTime` after now) are returned by the server but
   hidden by the app (verified 2026-12-02); `get_today_items` and
   `get_due_items` count them in `snoozed_count` and include them only with

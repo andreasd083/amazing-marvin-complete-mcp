@@ -131,8 +131,9 @@ async def create_label(
     Risk: Marvin keeps all labels in one list and every write replaces the
     whole list. The tool reads the list right before and checks afterwards,
     but a label changed in the app at that very moment, or on a device that
-    has not synced yet, can be lost; warnings says so when it is detected.
-    Three calls, and the Full Access Token. An account without any label
+    has not synced yet, can be lost; warnings says so when it is detected,
+    and before_write then has the list as it was read, to compare with in
+    the app. Three calls, and the Full Access Token. An account without any label
     list gets an error: create the first label in the app. Renaming,
     recoloring, grouping and deleting: in the app."""
     try:
@@ -200,13 +201,14 @@ async def set_mip(
     Show which ones are marked: get_categories(include_mip=true). A deleted
     project can stay in the list (state deleted there); remove it with
     important=false. Only open projects can be marked, not categories. The
-    app has a limit on how many (usually 3) that the API does not show; the
-    response says how many there are.
+    app has a limit on how many (usually 3) that the API does not show and
+    this tool does not enforce; what the app does above it is untested. The
+    response says how many there are: ask the user before going over 3.
     Risk: Marvin keeps the marks in one list and every write replaces the
     whole list. The tool reads right before and checks afterwards, but a
     change in the app at that very moment, or on a device that has not
-    synced yet, can be lost; warnings says so when it is detected. Three to
-    four calls, and the Full Access Token. An account without such a list
+    synced yet, can be lost; warnings says so when it is detected, and
+    before_write then has the ids as they were read. Three to four calls, and the Full Access Token. An account without such a list
     gets an error: mark the first project in the app."""
     try:
         title = None

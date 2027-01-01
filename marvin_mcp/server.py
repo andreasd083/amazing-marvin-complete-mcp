@@ -649,7 +649,7 @@ def tool_error(exc: Exception) -> dict:
     return {"error": f"Unexpected error: {type(exc).__name__}"}
 
 
-RawArg = Annotated[bool, Field(description="True = Marvin's full response. By default empty values and internal fields are left out; a missing field is empty, 0 or false")]
+RawArg = Annotated[bool, Field(description="True = Marvin's full response; for a calendar-synced task it can contain the calendar account's email address. By default two things are left out: values that are empty, 0 or false, and internal fields whatever their value (e.g. recurring, snooze, masterRank, calURL). A recurring occurrence is recognized by recurringTaskId")]
 
 
 # MCP tool annotations (hints to clients). Per the MCP spec,
@@ -1603,8 +1603,9 @@ ROLLOVER_TEXT = {
 
 def rollover_selection(state: str, items: list, target: str) -> tuple[str, str]:
     """(rollover, selection) that agree with the list (1.10.0). The setting is
-    cached for an hour; the list comes from Marvin now. If the list
-    contradicts a setting that was read as off, the list wins."""
+    cached for an hour; the list comes from Marvin now. Older items do not
+    prove that rollover is on: with the setting false in the database for
+    four hours Marvin still returned them (read 2027-01-01)."""
     items = [i for i in items or [] if isinstance(i, dict)]
     earlier = [i for i in items if (iso_day(i.get("day")) or target) < target]
     by_deadline = [i for i in items if i.get("day") != target and (iso_day(i.get("dueDate")) or "9999") <= target]
@@ -1612,8 +1613,8 @@ def rollover_selection(state: str, items: list, target: str) -> tuple[str, str]:
         extra = " Also items with a deadline up to the date." if any(i not in earlier for i in by_deadline) else ""
         return state, ROLLOVER_TEXT[state] + extra
     if any(i not in by_deadline for i in earlier):
-        return "on", ("Marvin returned open items from earlier days, so rollover is on: open items with day <= the "
-                      "date. The setting as read (at most an hour old) said off.")
+        return state, ("Marvin returned open items from earlier days although the rollover setting as read (at most an "
+                       "hour old) is off. Why is not known; the app's day view may show only the date's own items.")
     if earlier:
         return "unknown", ("The list has items from earlier days whose deadline has passed. They may be there for "
                            "their deadline or because rollover is on; the setting as read (at most an hour old) "

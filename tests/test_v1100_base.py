@@ -529,8 +529,8 @@ async def test_due_items_follow_the_account_mode(settings, real_profile_reads):
 
 
 @pytest.mark.parametrize("setting,items,state,words", [
-    (False, [{"_id": "a", "day": "2026-12-28"}], "on", "earlier days"),
-    (None, [{"_id": "a", "day": "2026-12-28"}], "on", "earlier days"),
+    (False, [{"_id": "a", "day": "2026-12-28"}], "off", "Why is not known"),
+    (None, [{"_id": "a", "day": "2026-12-28"}], "not_set", "Why is not known"),
     (False, [{"_id": "a", "day": "2026-12-30"}], "off", "only items with day = the date"),
     (False, [], "off", "only items with day = the date"),
     (False, [{"_id": "a", "day": "unassigned", "dueDate": "2026-12-30"}], "off", "deadline"),
@@ -674,3 +674,14 @@ async def test_200_too_many_requests_on_an_unsafe_write_is_unknown(settings, cal
     assert ("unknown whether anything was written" in str(e.value)) is unknown
     assert server.tool_error(e.value).get("write_outcome") == ("unknown" if unknown else None)
     assert len(sent) == 1
+
+
+def test_compact_shows_a_goal_section_only_while_linked():
+    """The section stays on the item after unlinking and would read as a link."""
+    linked = {"_id": "a", "title": "x", "g_in_g1": True, "g_sec_g1": "d", "g_in_g2": False, "g_sec_g2": "d", "g_sec_g3": "d"}
+    assert compact.doc(linked) == {"_id": "a", "title": "x", "g_in_g1": True, "g_sec_g1": "d"}
+
+
+def test_compact_leaves_out_internal_fields_whatever_their_value():
+    doc = {"_id": "a", "title": "x", "recurring": True, "recurringTaskId": "r", "snooze": 5, "calURL": "u", "calId": "c"}
+    assert compact.doc(doc) == {"_id": "a", "title": "x", "recurringTaskId": "r", "calId": "c"}

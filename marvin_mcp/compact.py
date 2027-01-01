@@ -6,8 +6,8 @@ along until somebody decides otherwise. `raw=true` gives Marvin's response
 untouched. The reason per field is in docs/field-reconciliation.md, section
 1.10.0.
 
-A field missing from a compact response is empty, 0 or false. The exceptions
-are in ALWAYS and KEEP_FALSE.
+A field missing from a compact response is empty, 0 or false, or is listed in
+DROP (left out whatever its value). Kept when empty: ALWAYS and KEEP_FALSE.
 """
 
 from __future__ import annotations
@@ -65,6 +65,8 @@ def doc(value: Any, kind: str = "item") -> Any:
             out[key] = v
         elif key in drop or key.startswith("g_rank_"):
             continue
+        elif key.startswith("g_sec_") and not value.get("g_in_" + key.removeprefix("g_sec_")):
+            continue  # the section stays after unlinking and would read as a link
         elif key in keep_false and v is not None and v != "":
             out[key] = v
         elif _empty(v):

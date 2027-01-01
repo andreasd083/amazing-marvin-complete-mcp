@@ -14,7 +14,8 @@ Marvin test account on 2026-12-31 and 2027-01-01.
   `get_children`, `get_categories`, `list_habits`, `get_habit`, `get_goals`
   and `get_reminders` now leave out empty values and internal fields. The
   outer shape of the response is the same, but a field that used to be `null`,
-  `""`, `0`, `false` or `[]` may be missing. `raw=true` gives Marvin's full
+  `""`, `0`, `false` or `[]` may be missing, and internal fields such as
+  `recurring` are missing whatever their value. `raw=true` gives Marvin's full
   response as before. If you have a script or prompt that reads `_rev`,
   `fieldUpdates`, `updatedAt` or similar, add `raw=true`.
 - A `parent_id` or label id that does not exist is now rejected before the
@@ -52,7 +53,7 @@ Marvin test account on 2026-12-31 and 2027-01-01.
 - `/doc/create` waits 3.1 s instead of 1.1 s after the previous call.
 - `get_today_items` and `get_due_items` follow the account's choice for missed
   recurring tasks (`rtSettings.missedMode`) for recurring tasks without one of
-  their own, and the rollover text no longer contradicts the list.
+  their own, and the rollover text says when the list and the setting disagree.
 - New `warnings` in responses: a task linked to a calendar was changed or
   deleted, a clock time or reminder has passed, an item is both in orbit and
   on the backburner, a feature behind a field is off, a page text was
