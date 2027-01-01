@@ -3,7 +3,7 @@
 Release notes for earlier versions are on the
 [GitHub releases page](https://github.com/andreasd083/amazing-marvin-complete-mcp/releases).
 
-## 1.10.0 (unreleased)
+## 1.10.0 (2027-01-01)
 
 Ten new tools (60 in all) for what Marvin 1.73 added, one retry rule for all
 calls, checks before a write, and shorter read responses. Tested against a
