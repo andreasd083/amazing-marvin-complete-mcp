@@ -635,8 +635,7 @@ The two can be used side by side and overlap for everyday planning. As read on
 the account, free time in the calendar, reordering lists, turning features on
 and off, and a guide to the app. This server has tools for deleting, time
 tracking, reward points, recording and pausing habits, and undoing a
-completion, runs on your own machine with your own tokens, and keeps the calls
-within Marvin's API limits.
+completion, and runs on your own machine with your own tokens.
 
 ## How this differs from existing alternatives
 

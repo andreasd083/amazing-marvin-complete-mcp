@@ -537,6 +537,12 @@ async def test_create_tasks_works_without_the_full_access_token(no_full_token, r
     assert "notes" not in out["tasks"][0] and "done project" in out["tasks"][1]["notes"][0]
 
 
+async def test_feature_warnings_are_silent_without_the_full_access_token(no_full_token, real_profile_reads, real_refs):
+    s = start(no_full_token)
+    out = await server.create_task.fn("x", review_date="2027-02-01", priority=1)
+    assert out["created"] and "warnings" not in out and s.n("/doc") == 0
+
+
 # ---------------------------------------------------------------- Time zones
 
 
