@@ -651,3 +651,26 @@ async def test_delete_missing_notebook_is_already_absent(settings):
     assert "run the tool again" in out["error"] and "nb" in s.docs
     start(settings, notebook=[500] * 3)
     assert "error" in await nbt.delete_notebook.fn(notebook_id="nb")
+
+
+@pytest.mark.parametrize("call,unknown", [
+    (lambda c: c.add_task({"title": "x"}), True),
+    (lambda c: c.add_project({"title": "x"}), True),
+    (lambda c: c.get_doc("x", retry_429=False), False),
+    (lambda c: c.request("POST", "/doc/update", json={}, retry_429=False), False),
+])
+async def test_200_too_many_requests_on_an_unsafe_write_is_unknown(settings, call, unknown):
+    """Not a refusal by the API itself: a blind repeat could give a duplicate."""
+    sent = []
+
+    def handler(request):
+        sent.append(request)
+        return httpx.Response(200, json={"error": "too_many_requests"})
+
+    c = MarvinClient(settings, RateLimiter(), transport=httpx.MockTransport(handler))
+    with pytest.raises(MarvinError) as e:
+        await call(c)
+    assert e.value.outcome_unknown is unknown
+    assert ("unknown whether anything was written" in str(e.value)) is unknown
+    assert server.tool_error(e.value).get("write_outcome") == ("unknown" if unknown else None)
+    assert len(sent) == 1

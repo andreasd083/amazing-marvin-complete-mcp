@@ -283,6 +283,10 @@ class MarvinClient:
             )
             limited.pause_s = secs
             limited.refused = False
+            if rt.policy_for(method, endpoint) == "unsafe":
+                # Not a refusal by the API itself, so the write may be there.
+                limited.args = (f"{limited} - {UNKNOWN_TEXT}",)
+                limited.outcome_unknown = True
             raise limited
         if method.upper() == "GET" and endpoint == "/doc" and err == "not_found":
             return
