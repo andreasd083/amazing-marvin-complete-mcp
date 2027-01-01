@@ -47,6 +47,11 @@ def reset() -> None:
     _cache.clear()
 
 
+def is_cached(key: str) -> bool:
+    hit = _cache.get(key)
+    return bool(hit) and hit[0] > time.monotonic()
+
+
 def now_local() -> datetime:
     """The local clock; a function so tests can inject the time."""
     return datetime.now(TIMEZONE)
@@ -68,7 +73,8 @@ async def read_profile_item(key: str) -> tuple[Any, bool, bool]:
     global fetches
     fetches += 1
     try:
-        doc = await client.get_doc(key)
+        # A setting is not worth a minute's wait: on a 429 the default applies.
+        doc = await client.get_doc(key, retry_429=False)
     except (MarvinError, DailyBudgetExceeded, QueueTimeout) as exc:
         logger.warning("ProfileItems %s could not be read: %s", key, type(exc).__name__)
         _cache[key] = (time.monotonic() + FAILURE_TTL_S, None, False, False)

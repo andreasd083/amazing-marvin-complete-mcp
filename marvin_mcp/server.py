@@ -1,9 +1,9 @@
 """MCP server for Amazing Marvin with complete public-API coverage.
 
-50 tools covering all ~31 documented public endpoints (plus the undocumented
+60 tools covering all ~31 documented public endpoints (plus the undocumented
 /doneItems): core CRUD + priority, recurring tasks, notebooks,
 habits, time blocks (read + experimental create), time tracking, labels,
-goals, reminders, and kudos/reward points. Deliberately no Smart List /
+goals, helper notes, reminders, and kudos/reward points. Deliberately no Smart List /
 task-picking logic — Marvin's own Spotlight does the picking.
 
 As of 1.1.0, every writable field in Marvin's official data model (Tasks and
@@ -26,39 +26,58 @@ from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
+from fastmcp.server.middleware import Middleware
 from pydantic import Field
 
 from . import chain as chainmod
+from . import compact
 from . import profile as prof
+from . import refs
 from . import taskreminders as tr
 from .chain import Chain, ChainError
 from .client import MarvinClient, MarvinError, local_today
 from .config import TIMEZONE, Settings, load_settings
 from .notes import protect_markdown, protection_note
 from .ratelimit import DailyBudgetExceeded, QueueTimeout, RateLimiter
+from .retry import call_scope
 
 logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
-    "Amazing Marvin MCP — 50 tools. Areas: tasks (create/update/mark_done/"
-    "unmark_done/delete_task, mark_project_done, set_priority, get_today/due/done_items; size, "
+    "Amazing Marvin MCP — 60 tools. Areas: tasks (create/update/mark_done/"
+    "unmark_done/delete_task, create_tasks (up to 20), mark_project_done, set_priority, "
+    "get_today/due/done_items; size, "
     "subtasks, times and reminders in the app's form), recurring tasks "
     "(create/update_recurring_task), notebooks (get_notebooks, get_notebook, "
     "search_notebooks, create/update/delete_notebook, create/update/"
     "delete_notebook_page), structure (get_categories, get_children, create/update/"
-    "convert_category_or_project, get_labels), habits (list_habits, get_habit, "
-    "record_habit), time (get_today_time_blocks, create_time_block, start/"
+    "convert_category_or_project, set_mip, get_labels, create_label), habits (list_habits, "
+    "get_habit, create_habit, pause_habit, record_habit), time (get_today_time_blocks, "
+    "create_time_block, start/"
     "stop_tracking, get_tracked_item, get_time_tracks), rewards (get_kudos, "
     "claim/unclaim/spend/reset_reward_points), reminders (get/set/delete_reminder), "
-    "goals (get_goals), account (get_account_info, test_connection, get_rate_limit_status), "
-    "calendar (create_event). Cannot via MCP but in the app: create habits, labels "
-    "and goals. Notes: bullets with '*', checklists with '- [ ]'. "
+    "goals and dreams (get_goals, save_goal, link_to_goal), the day's helper note "
+    "(get/set_helper_note), account (get_features, get_account_info, test_connection, "
+    "get_rate_limit_status), "
+    "calendar (create_event). Cannot via MCP but in the app: turn features on or off, "
+    "edit or delete habits, delete goals and labels, smart lists. "
+    "Notes: bullets with '*', checklists with '- [ ]'. "
     "Call list_capabilities for the full map with can/cannot per tool before "
     "assuming something is impossible. Marvin budget: 1440 calls/day, at most one "
     "call every three seconds."
 )
 
+
+class CallScopeMiddleware(Middleware):
+    """Gives every tool call its own time frame for retries (retry.py)."""
+
+    async def on_call_tool(self, context, call_next):
+        with call_scope():
+            return await call_next(context)
+
+
 mcp: FastMCP = FastMCP(name="amazing-marvin", instructions=INSTRUCTIONS)
+mcp.add_middleware(CallScopeMiddleware())
 
 _client: MarvinClient | None = None
 _limiter: RateLimiter | None = None
@@ -86,6 +105,7 @@ def init(settings: Settings, transport=None) -> None:
     _done_cache.clear()
     _missed_cache.clear()
     prof.reset()
+    refs.reset()
     for hook in RESET_HOOKS:
         hook()
 
@@ -356,6 +376,40 @@ async def clear_task_reminders(c: Chain, doc: dict, item_id: str, *, clear_list:
     return ids
 
 
+def past_time_warnings(fields: dict) -> list[str]:
+    """Clock times and own reminders written with a time that has already
+    passed (1.10.0). Marvin accepts them."""
+    now = prof.now_local().timestamp()
+
+    def at(s: float) -> str:
+        return datetime.fromtimestamp(s, TIMEZONE).strftime("%Y-%m-%d %H:%M")
+
+    out = []
+    t = fields.get("reminderTime")
+    if isinstance(t, (int, float)) and t < now:
+        out.append(f"The clock time {at(t)} has already passed: expect no reminder.")
+    past = [at(r["time"]) for r in fields.get("reminders") or [] if isinstance(r, dict) and r.get("time", now) < now]
+    if past:
+        out.append(f"The reminder {', '.join(past)} has already passed: expect no notification.")
+    return out
+
+
+ORBIT_BACKBURNER_WARNING = (
+    "The item is now both in orbit and on the backburner. They are opposites: orbit is what you keep in view, the "
+    "backburner what you wait with. Remove one of them."
+)
+
+
+def orbit_conflict(orbit: bool | None, backburner: bool | None, result: Any) -> list[str]:
+    """Only when the call set one of them; the state is read from the write's response."""
+    if not (orbit or backburner):
+        return []
+    doc = result if isinstance(result, dict) else {}
+    both = (orbit if orbit is not None else doc.get("orbit")) and (
+        backburner if backburner is not None else doc.get("backburner"))
+    return [ORBIT_BACKBURNER_WARNING] if both else []
+
+
 async def write_time_and_reminders(
     c: Chain, item_id: str, title: str, day: str | None, time_hhmm: str | None, reminders: list[str] | None,
     existing_doc: dict | None = None, result_box: dict | None = None,
@@ -451,6 +505,15 @@ async def missed_modes(gen_ids: set[str]) -> tuple[dict[str, str], list[str], in
     return modes, failed, reads
 
 
+async def account_missed_mode() -> str:
+    """The account's choice for recurring tasks without a mode of their own
+    (rtSettings.missedMode, read 2026-12-31): carry, stack or skip. '' when
+    the key is missing, unknown or cannot be read - then the assumption in
+    the response applies."""
+    val, _exists, ok = await prof.read_profile_item("rtSettings.missedMode")
+    return val if ok and val in ("carry", "stack", "skip") else ""
+
+
 def hidden_occurrences(items: list, modes: dict[str, str], target: str, kind: str) -> set[str]:
     """Ids of occurrences the app hides: carry shows the oldest open one,
     skip (day view only) shows the date's own (as the app does)."""
@@ -492,6 +555,9 @@ async def filtered_listing(items: list, target: str, kind: str, include_hidden: 
         and isinstance(it.get("day"), str) and it["day"] < today
     }
     modes, failed, reads = await missed_modes(gen_ids) if gen_ids else ({}, [], 0)
+    account_mode = await account_missed_mode() if "" in modes.values() else ""
+    followers = sum(1 for m in modes.values() if m == "")
+    modes = {gid: m or account_mode for gid, m in modes.items()}
     logger.debug("Filter %s: %d recurring-task reads (%d candidates)", kind, reads, len(gen_ids))
     hidden = hidden_occurrences(items, modes, target, kind)
     snoozed = snoozed_ids(items, prof.now_local().timestamp() * 1000)
@@ -515,6 +581,8 @@ async def filtered_listing(items: list, target: str, kind: str, include_hidden: 
             for it in items if str(it.get("_id")) in snoozed
         ]
         out["snoozed_included"] = include_snoozed
+    if account_mode:
+        out["account_missed_mode"] = {"mode": account_mode, "applied_to": followers}
     if any(m == "" for m in modes.values()):
         out["assumption"] = "Recurring tasks using the account default ('Use my default') are assumed to be Keep them all and are not filtered."
     if failed:
@@ -529,6 +597,41 @@ async def filtered_listing(items: list, target: str, kind: str, include_hidden: 
     return out
 
 
+# Calendar sync (1.10.0, verified 2026-12-31): the sync runs in the app, and the
+# fields calId, calURL, calData and etag are its own. This server reads calId
+# to be able to warn and never writes any of them.
+CAL_CHANGE_WARNING = (
+    "The task is linked to a calendar (calId). A changed day, clock time, title or estimate probably jumps back to the "
+    "calendar's value at the next sync. Make the change in the Marvin app or in the calendar instead; with one-way "
+    "sync only in the calendar."
+)
+CAL_DELETE_WARNING = (
+    "{n} linked to a calendar (calId): the event probably remains in the external calendar. Delete it there."
+)
+
+MIP_WARNING = (
+    "The project was among the Most Important Projects, and its id remains in that list. Remove it with "
+    "set_mip(project_id, important=false)."
+)
+
+
+async def listed_as_mip(project_id: str) -> bool:
+    """One extra /doc after a project was deleted. If the list cannot be read nothing is said."""
+    client = get_client()
+    if not client.has_full_access:
+        return False
+    try:
+        doc = await client.get_doc("MIP", retry_429=False)
+    except (MarvinError, DailyBudgetExceeded, QueueTimeout):
+        return False
+    val = doc.get("val") if isinstance(doc, dict) else None
+    return isinstance(val, list) and project_id in val
+
+
+def has_calendar(doc: Any) -> bool:
+    return isinstance(doc, dict) and bool(doc.get("calId"))
+
+
 def is_absent(result: Any) -> bool:
     """delete_doc got a 404 and counts the document as already deleted."""
     return isinstance(result, dict) and result.get("already_absent") is True
@@ -538,9 +641,15 @@ def tool_error(exc: Exception) -> dict:
     if isinstance(exc, ChainError):
         return exc.as_dict()
     if isinstance(exc, (DailyBudgetExceeded, QueueTimeout, MarvinError)):
-        return {"error": str(exc)}
+        out = {"error": str(exc)}
+        if getattr(exc, "outcome_unknown", False):
+            out["write_outcome"] = "unknown"
+        return out
     logger.exception("Unexpected error")
     return {"error": f"Unexpected error: {type(exc).__name__}"}
+
+
+RawArg = Annotated[bool, Field(description="True = Marvin's full response. By default empty values and internal fields are left out; a missing field is empty, 0 or false")]
 
 
 # MCP tool annotations (hints to clients). Per the MCP spec,
@@ -588,7 +697,7 @@ async def create_task(
     title: Annotated[str, Field(description="Task title")],
     parent_id: Annotated[
         str | None,
-        Field(description="ID of the category/project the task belongs in (from get_categories). Omit for the Inbox. NOTE: the server does not validate the ID — a wrong parentId yields an orphan reachable only via date reads (live-tested 2026-08-29); repaired by running FIX_CYCLES() in the app's console"),
+        Field(description="ID of the category/project the task belongs in (from get_categories). Omit for the Inbox. An ID that does not exist is rejected before the write"),
     ] = None,
     day: Annotated[
         str | None,
@@ -711,12 +820,18 @@ async def create_task(
             data["customSection"] = custom_section
         if time_block_section:
             data["timeBlockSection"] = time_block_section
+        notes += await refs.check(data.get("parentId"), label_ids, creating=True)
         created = await get_client().add_task(data)
         out: dict[str, Any] = {"created": created}
         if notes:
             out["notes"] = notes
+        given = {"priority": priority, "frog": frog, "note": note, "size": size, "subtasks": subtasks, "time": time,
+                 "reminders": reminders, "label_ids": label_ids, "time_estimate_minutes": time_estimate_minutes,
+                 "planned_week": planned_week, "planned_month": planned_month, "review_date": review_date,
+                 "backburner": backburner, "is_reward": is_reward, "reward_points": reward_points,
+                 "time_block_section": time_block_section}
         if not (size is not None or subtasks or time or reminders):
-            return out
+            return await features.add_warnings(out, given)
         task_id = created.get("_id") if isinstance(created, dict) else None
         if not task_id:
             out["warning"] = "The task was created but the response had no id; size, subtasks, time and reminders were not written."
@@ -731,12 +846,15 @@ async def create_task(
         if fields or raw:
             await c.step("write size and subtasks", lambda: get_client().update_doc(task_id, build_setters(fields, raw)))
         if time or reminders:
-            _, more = await write_time_and_reminders(
+            written, more = await write_time_and_reminders(
                 c, task_id, data["title"], iso_day(data.get("day")), time or None, reminders
             )
             out.setdefault("notes", []).extend(more)
+            past = past_time_warnings(written)
+            if past:
+                out["warnings"] = past
         out["completed_steps"] = c.completed
-        return out
+        return await features.add_warnings(out, given)
     except Exception as e:
         return tool_error(e)
 
@@ -889,7 +1007,7 @@ async def unmark_done(
     undo=true, as the app's undo does. Kudos are not adjusted. The
     task's rewardPoints are taken back by the server (live-tested
     2026-12-01); unclaim_reward_points afterwards gets 404 "No such entry"
-    (verified twice). A permanent 500 = the
+    (verified twice). A 404 = the
     document does not exist."""
     try:
         c = Chain()
@@ -1055,7 +1173,7 @@ async def mark_project_done(
 async def update_task(
     item_id: Annotated[str, Field(description="Task ID")],
     title: Annotated[str | None, Field(description="New title")] = None,
-    parent_id: Annotated[str | None, Field(description="Move to category/project ID (not validated by the server — a wrong ID yields an orphan, live-tested 2026-08-29; repaired by running FIX_CYCLES() in the app's console)")] = None,
+    parent_id: Annotated[str | None, Field(description="Move to category/project ID, or 'unassigned' for the Inbox. An ID that does not exist is rejected before the write")] = None,
     day: Annotated[
         str | None,
         Field(description="Schedule on YYYY-MM-DD, 'today', or 'unassigned' to unschedule"),
@@ -1145,9 +1263,11 @@ async def update_task(
     dotted keys. parent_id or subtasks on a recurring occurrence give a
     warning: the recurring task stays as it is, so future occurrences
     follow it — change it with update_recurring_task. Strategy-dependent
-    fields are stored even when the strategy is off in the app. A sporadic
-    500 on /doc/update is transient (retried once); a permanent 500 = the
-    document does not exist."""
+    fields are stored even when the strategy is off in the app. If the
+    task is linked to a calendar, warnings says that the change probably
+    jumps back at the next sync. A new title on a task with a clock time
+    keeps the time first, as the app does. A 404 = the document does not
+    exist."""
     try:
         fields: dict[str, Any] = {}
         if title is not None:
@@ -1213,6 +1333,7 @@ async def update_task(
         wants_sub = bool(subtasks_add or subtasks_done or subtasks_rename)
         if not fields and not wants_sub and time is None and reminders is None:
             return {"error": "No fields to update were given."}
+        notes += await refs.check(fields.get("parentId"), label_ids)
         c = Chain()
         out: dict[str, Any] = {}
         needs_doc = wants_sub or time is not None or reminders is not None or "day" in fields or "parentId" in fields
@@ -1249,9 +1370,18 @@ async def update_task(
                     f"in reminders: {[r.get('time') for r in (doc.get('reminders') or [])]}; their server entries "
                     "are not touched (the server has already removed an entry whose time has passed)."
                 )
+        # The clock time also stands first in the title (the app's form). A new title must not lose it.
+        if "title" in fields and time is None and not clear_t and doc.get("taskTime"):
+            fields["title"] = tr.with_time_prefix(fields["title"], doc["taskTime"])
         if fields or raw:
             result = await c.step("update", lambda: get_client().update_doc(item_id, build_setters(fields, raw)))
             out["updated"] = result
+            if "title" in fields and time is None and not doc and isinstance(result, dict) and result.get("taskTime"):
+                # The document was not read before; the response shows that the task has a clock time.
+                with_time = tr.with_time_prefix(fields["title"], result["taskTime"])
+                if with_time != fields["title"]:
+                    out["updated"] = await c.step("put the clock time first in the title", lambda: get_client().update_doc(
+                        item_id, make_setters({"title": with_time})))
         if clear_t:
             await c.step("remove the server entry T", lambda: get_client().delete_reminders([item_id]))
         if moved_t is not None:
@@ -1267,10 +1397,24 @@ async def update_task(
             if "doc" in box:
                 # updated shows the state after the last write.
                 out["updated"] = box["doc"]
+            fields = {**fields, **tfields}
+        warnings = past_time_warnings(fields) + orbit_conflict(orbit, backburner, out.get("updated"))
+        if warnings:
+            out["warnings"] = warnings
+        # The document is already read, or came back from the write: no extra call.
+        if ({"title", "day", "timeEstimate", "taskTime"} & set(fields) or time is not None) and (
+                has_calendar(doc) or has_calendar(out.get("updated"))):
+            out.setdefault("warnings", []).append(CAL_CHANGE_WARNING)
         if notes:
             out["notes"] = notes
         out["completed_steps"] = c.completed
-        return out
+        return await features.add_warnings(out, {
+            "note": note, "label_ids": label_ids, "time_estimate_minutes": time_estimate_minutes,
+            "start_date": start_date, "end_date": end_date, "planned_week": planned_week,
+            "planned_month": planned_month, "review_date": review_date, "backburner": backburner,
+            "reward_points": reward_points, "time_block_section": time_block_section,
+            "snooze_until_unix_ms": snooze_until_unix_ms, "perma_snooze_time": perma_snooze_time, "orbit": orbit,
+            "size": size, "subtasks_add": subtasks_add, "time": time, "reminders": reminders})
     except Exception as e:
         return tool_error(e)
 
@@ -1294,7 +1438,7 @@ async def set_priority(
     isStarred 3/2/1/-1; Low priority is shown only with 'Enable low
     priority' on. Does not apply to projects: they use the string field
     priority ('high'/'mid'/'low'); set it via update_category_or_project.
-    A permanent 500 = the task does not exist (deleted or wrong ID)."""
+    A 404 = the task does not exist (deleted or wrong ID)."""
     try:
         fields: dict[str, Any] = {}
         if priority is not None:
@@ -1304,7 +1448,7 @@ async def set_priority(
         if not fields:
             return {"error": "Provide priority and/or frog."}
         result = await get_client().update_doc(item_id, make_setters(fields))
-        return {"updated": result}
+        return await features.add_warnings({"updated": result}, {"priority": priority, "frog": frog})
     except Exception as e:
         return tool_error(e)
 
@@ -1372,7 +1516,7 @@ async def delete_task(
             gen = await read_doc(c, gen_id, "read the recurring task")
             if gen.get("db") != "RecurringTasks":
                 # The recurring task is deleted: /doc answers 200 with {"error": "not_found",
-                # "reason": "deleted"}, and /doc/update on it gives 500. Only the occurrence
+                # "reason": "deleted"}, and /doc/update on it gives 404. Only the occurrence
                 # is deleted.
                 out["recurring_task_missing"] = gen_id
                 gen_id = None
@@ -1405,6 +1549,9 @@ async def delete_task(
                 out["already_absent"] = absent
             out.update({"deleted_occurrences": list(targets), "deleted_recurring_task": gen_id,
                         "note": "Completed occurrences are kept. Current clients remove the rows at once (verified 2026-12-01/02); an older client may show them until it is reloaded."})
+            synced = [oid for oid, d in targets.items() if has_calendar(d)]
+            if synced:
+                out["warnings"] = [CAL_DELETE_WARNING.format(n=f"{len(synced)} of the occurrences ({', '.join(synced)}) are")]
             out["completed_steps"] = c.completed
             return out
         rt_ids: list[str] = []
@@ -1418,9 +1565,14 @@ async def delete_task(
             out["reminders_removed"] = removed
         result = await c.step("delete", lambda: get_client().delete_doc(item_id))
         forget_done(item_id)
+        refs.forget_parent(item_id)
         out["deleted"] = result
         if is_absent(result):
             out["already_absent"] = True
+        if has_calendar(doc):
+            out["warnings"] = [CAL_DELETE_WARNING.format(n="The item is")]
+        if doc.get("type") == "project" and await listed_as_mip(item_id):
+            out.setdefault("warnings", []).append(MIP_WARNING)
         out["completed_steps"] = c.completed
         out["note"] = ("Current Marvin clients remove the row at once (verified 2026-12-01/02); an older client may "
                        "show it until it is reloaded - do not touch it before then.")
@@ -1449,6 +1601,29 @@ ROLLOVER_TEXT = {
 }
 
 
+def rollover_selection(state: str, items: list, target: str) -> tuple[str, str]:
+    """(rollover, selection) that agree with the list (1.10.0). The setting is
+    cached for an hour; the list comes from Marvin now. If the list
+    contradicts a setting that was read as off, the list wins."""
+    items = [i for i in items or [] if isinstance(i, dict)]
+    earlier = [i for i in items if (iso_day(i.get("day")) or target) < target]
+    by_deadline = [i for i in items if i.get("day") != target and (iso_day(i.get("dueDate")) or "9999") <= target]
+    if state not in ("off", "not_set"):
+        extra = " Also items with a deadline up to the date." if any(i not in earlier for i in by_deadline) else ""
+        return state, ROLLOVER_TEXT[state] + extra
+    if any(i not in by_deadline for i in earlier):
+        return "on", ("Marvin returned open items from earlier days, so rollover is on: open items with day <= the "
+                      "date. The setting as read (at most an hour old) said off.")
+    if earlier:
+        return "unknown", ("The list has items from earlier days whose deadline has passed. They may be there for "
+                           "their deadline or because rollover is on; the setting as read (at most an hour old) "
+                           "said off.")
+    if by_deadline:
+        return state, ("Items with day = the date, and items with a deadline up to the date that Marvin adds. The "
+                       "rollover setting as read (at most an hour old) is off.")
+    return state, ROLLOVER_TEXT[state]
+
+
 async def day_context() -> dict:
     """The day start for the response: {'day_start': 'HH:MM'} when it is not midnight."""
     start = await prof.day_start_minutes()
@@ -1472,6 +1647,7 @@ async def get_today_items(
     include_snoozed: Annotated[
         bool, Field(description="True = include snoozed tasks (itemSnoozeTime in the future), which the app hides")
     ] = False,
+    raw: RawArg = False,
 ) -> dict:
     """Get open tasks and projects for a day (rollover: earlier days too).
     The selection depends on the account's rollover (strategies.rollover,
@@ -1483,8 +1659,10 @@ async def get_today_items(
     the response shows day_start.
     Filters as the app does: If you miss one = Keep just one (carry) shows
     only the oldest open occurrence, Only the current one (skip) only the
-    date's own; Keep them all and the account default show all. The mode is
-    read (/doc) only for recurring tasks with an open occurrence before
+    date's own; Keep them all shows all. A recurring task without a mode of
+    its own follows the account's choice (rtSettings.missedMode, cached for
+    an hour); if that is not set all are shown and assumption says so. The
+    mode is read (/doc) only for recurring tasks with an open occurrence before
     today, cached until local midnight. Snoozed tasks (itemSnoozeTime after
     now) are returned by the server but hidden by the app (verified
     2026-12-02): they are counted in snoozed_count and listed under
@@ -1502,9 +1680,11 @@ async def get_today_items(
             check_iso_date(date, "date")
         items = await get_client().today_items(target)
         state = await prof.rollover_state()
-        head = {"date": target, "rollover": state, "selection": ROLLOVER_TEXT[state], **ctx}
+        state, selection = rollover_selection(state, items, target)
+        head = {"date": target, "rollover": state, "selection": selection, **ctx}
         out = await filtered_listing(items, target, "today", include_hidden, head,
                                      today=today, include_snoozed=include_snoozed)
+        out["items"] = compact.docs(out["items"], raw=raw)
         out["profile_reads"] = prof.fetches - before
         return out
     except Exception as e:
@@ -1522,6 +1702,7 @@ async def get_due_items(
     include_snoozed: Annotated[
         bool, Field(description="True = include snoozed tasks (itemSnoozeTime in the future)")
     ] = False,
+    raw: RawArg = False,
 ) -> dict:
     """Get open tasks and projects with a deadline today or earlier.
     Filters Keep just one (carry) as the app does: only the oldest open
@@ -1536,8 +1717,10 @@ async def get_due_items(
         today = await user_today()
         target = by or today
         items = await get_client().due_items(target)
-        return await filtered_listing(items, target, "due", include_hidden, {"by": target},
-                                      today=today, include_snoozed=include_snoozed)
+        out = await filtered_listing(items, target, "due", include_hidden, {"by": target},
+                                     today=today, include_snoozed=include_snoozed)
+        out["items"] = compact.docs(out["items"], raw=raw)
+        return out
     except Exception as e:
         return tool_error(e)
 
@@ -1552,6 +1735,7 @@ async def get_done_items(
         int,
         Field(description="Days before the date for which /doneItems is also fetched, to catch tasks scheduled earlier but completed on the date. Each day = one read call (~3.1 s in the queue). Default 7", ge=0, le=14),
     ] = 7,
+    raw: RawArg = False,
 ) -> dict:
     """Get tasks completed on a given date.
     Tasks completed on a given date (doneAt within that day, configured
@@ -1586,7 +1770,7 @@ async def get_done_items(
         key = (target, lookback_days)
         cached = _done_cache.get(key)
         if cached and cached[0] > time.monotonic():
-            return {**cached[1], "cached": True}
+            return {**cached[1], "items": compact.docs(cached[1]["items"], raw=raw), "cached": True}
         start = datetime.strptime(target, "%Y-%m-%d").replace(tzinfo=TIMEZONE)
         lo, hi = day_bounds_ms(target)
         client = get_client()
@@ -1605,7 +1789,7 @@ async def get_done_items(
                     )
                 continue
             try:
-                day_items = await client.done_items(day)
+                day_items = await client.done_items(day, retry_429=False)
             except (MarvinError, DailyBudgetExceeded, QueueTimeout) as e:
                 warning = str(e)
                 missing.append(day)
@@ -1639,7 +1823,8 @@ async def get_done_items(
             )
         else:
             _done_cache[key] = (time.monotonic() + DONE_CACHE_TTL_S, result)
-        return result
+        # The cache holds the full items; the response is shortened here.
+        return {**result, "items": compact.docs(items, raw=raw)}
     except Exception as e:
         return tool_error(e)
 
@@ -1650,6 +1835,7 @@ async def get_children(
         str,
         Field(description="Category/project ID, 'unassigned' for the Inbox, or 'root' for the top level"),
     ],
+    raw: RawArg = False,
 ) -> dict:
     """Get open tasks and subprojects in a category or project.
     Returns direct
@@ -1660,19 +1846,31 @@ async def get_children(
     FIX_CYCLES() in the app's console (a documented troubleshooting path)."""
     try:
         items = await get_client().children(parent_id)
-        return {"parent_id": parent_id, "count": len(items), "items": items}
+        return {"parent_id": parent_id, "count": len(items), "items": compact.docs(items, raw=raw)}
     except Exception as e:
         return tool_error(e)
 
 
 @mcp.tool(annotations=READONLY)
-async def get_categories() -> dict:
+async def get_categories(
+    raw: RawArg = False,
+    include_mip: Annotated[bool, Field(
+        description="true = also show the Most Important Projects, with done and deleted ones that remain in the list (1-6 more calls)")] = False,
+) -> dict:
     """Get all categories and projects as a hierarchy with id and parentId.
     Get all categories and projects (the whole hierarchy; parentId='root'
     is the top level). Use to find the right parent_id when creating/moving."""
     try:
         cats = await get_client().categories()
-        return {"count": len(cats), "categories": cats}
+        refs.remember("parents", cats)
+        out: dict[str, Any] = {"count": len(cats), "categories": compact.docs(cats, raw=raw)}
+        if include_mip:
+            try:
+                out["most_important_projects"] = await shared_lists.mip_state(
+                    {c["_id"]: c for c in cats if isinstance(c, dict) and c.get("_id")})
+            except (MarvinError, DailyBudgetExceeded, QueueTimeout) as exc:
+                out["most_important_projects"] = {"error": str(exc)}
+        return out
     except Exception as e:
         return tool_error(e)
 
@@ -1801,8 +1999,13 @@ async def create_category_or_project(
                 data["isFrogged"] = frog
             if label_ids:
                 data["labelIds"] = label_ids
+            notes += await refs.check(parent_id, label_ids, creating=True)
             created = await get_client().add_project(data)
-            return {"created": created, **({"notes": notes} if notes else {})}
+            refs.add_parent(created)
+            return await features.add_warnings({"created": created, **({"notes": notes} if notes else {})}, {
+                "note": note, "time_estimate_minutes": time_estimate_minutes, "planned_week": planned_week,
+                "planned_month": planned_month, "review_date": review_date, "priority": priority, "frog": frog,
+                "label_ids": label_ids})
         # Own _id: /doc/create does not echo back the server-generated id
         # (verified against the live API 2026-08-19), so we set it ourselves
         # in order to be able to return it.
@@ -1833,8 +2036,12 @@ async def create_category_or_project(
         if review_date:
             check_iso_date(review_date, "review_date")
             doc["reviewDate"] = review_date
+        notes += await refs.check(parent_id, label_ids, creating=True)
         created = await get_client().create_doc(doc)
-        return {"created": created, **({"notes": notes} if notes else {})}
+        refs.add_parent(doc)
+        return await features.add_warnings({"created": created, **({"notes": notes} if notes else {})}, {
+            "note": note, "time_estimate_minutes": time_estimate_minutes, "planned_week": planned_week,
+            "planned_month": planned_month, "review_date": review_date, "label_ids": label_ids})
     except Exception as e:
         return tool_error(e)
 
@@ -1929,12 +2136,9 @@ async def update_category_or_project(
     even when the strategy is disabled in the app. Do not complete projects
     here (done via /doc/update skips the app's side effects) — that is done
     in the Marvin app.
-    Note: Marvin's server can sporadically respond 500 on /doc/update
-    (transient and atomic); just retry. But a PERMANENT 500 (persists across
-    retries) means the document does not exist — deleted, or a
-    wrong/never-existing ID (the server responds 500 instead of 404 for
-    missing IDs, verified live 2026-08-29). Fetch a fresh ID via
-    get_categories/get_children."""
+    Note: a 404 means the document does not exist — deleted, or a wrong ID.
+    Fetch a fresh ID via get_categories/get_children. A transient 500 is
+    retried by this server (the write is all or nothing)."""
     try:
         project_only = {
             "day": day, "due_date": due_date, "priority": priority,
@@ -2021,16 +2225,24 @@ async def update_category_or_project(
             fields["noAutoOrbit"] = no_auto_orbit
         if not fields:
             return {"error": "No fields to update were given."}
+        notes += await refs.check(parent_id, label_ids)
         result = await get_client().update_doc(item_id, make_setters(fields))
         out: dict[str, Any] = {"updated": result}
         if notes:
             out["notes"] = notes
+        warnings = orbit_conflict(orbit, backburner, result)
+        if warnings:
+            out["warnings"] = warnings
         if note is not None:
             out["note_page"] = (
                 "If the project/category has a notebook, note is written to its first page; "
                 "if the notebook has no pages the server creates page 1."
             )
-        return out
+        return await features.add_warnings(out, {
+            "note": note, "time_estimate_minutes": time_estimate_minutes, "start_date": start_date,
+            "end_date": end_date, "planned_week": planned_week, "planned_month": planned_month,
+            "review_date": review_date, "priority": priority, "frog": frog, "size": size, "label_ids": label_ids,
+            "backburner": backburner, "orbit": orbit})
     except Exception as e:
         return tool_error(e)
 
@@ -2108,10 +2320,12 @@ async def convert_category_or_project(
 
 
 @mcp.tool(annotations=READONLY)
-async def list_habits() -> dict:
+async def list_habits(raw: RawArg = False) -> dict:
     """Get all habits with title, settings and history.
-    Get all habits as full documents incl. title, settings and history
-    ([time1, value1, time2, value2, ...], unix ms). Requires the Full Access
+    Get all habits with title, settings and history
+    ([time1, value1, time2, value2, ...], unix ms). mode says whether the
+    habit is tracked, built or to be quit; paused whether it is paused
+    today, and paused_until the day it comes back. Requires the Full Access
     Token (the raw variant of /habits). Important (verified live 2026-08-19):
     non-raw /habits would be wrong here — it reads the server's tracking
     registry, which is created lazily on the first recording, so
@@ -2119,7 +2333,10 @@ async def list_habits() -> dict:
     titles."""
     try:
         habits = await get_client().habits(raw=True)
-        return {"count": len(habits), "habits": habits}
+        shown = compact.docs(habits, "habit", raw=raw)
+        if not raw and isinstance(habits, list):
+            await tools_habits.describe(habits, shown)
+        return {"count": len(habits), "habits": shown}
     except Exception as e:
         return tool_error(e)
 
@@ -2127,13 +2344,27 @@ async def list_habits() -> dict:
 @mcp.tool(annotations=READONLY)
 async def get_habit(
     habit_id: Annotated[str, Field(description="Habit ID (from list_habits)")],
+    raw: RawArg = False,
 ) -> dict:
     """Get a habit's server tracking record with its full history.
     Get the server's tracking record for a single habit (habitId + full
-    history — the source of truth for recordings). Note: the response lacks
-    title and settings; those are in list_habits."""
+    history — the source of truth for recordings), plus title, mode and
+    pause from the habit's document. Other settings are in list_habits. Two
+    calls (raw=true: one, only the tracking record)."""
     try:
-        return {"habit": await get_client().habit(habit_id)}
+        habit = await get_client().habit(habit_id)
+        if raw:
+            return {"habit": habit}
+        out: dict[str, Any] = {"habit": compact.doc(habit, "habit")}
+        try:  # the tracking record lacks title, mode and pause
+            doc = await get_client().get_doc(habit_id)
+        except (MarvinError, DailyBudgetExceeded, QueueTimeout):
+            doc = None
+        if isinstance(doc, dict) and doc.get("db") == "Habits":
+            state: dict[str, Any] = {"title": doc.get("title")}
+            await tools_habits.describe([doc], [state])
+            out |= state
+        return out
     except Exception as e:
         return tool_error(e)
 
@@ -2231,7 +2462,7 @@ async def create_time_block(
             "createdAt": now_ms(),
         }
         created = await get_client().create_doc(doc)
-        return {"created": created, "time_block_id": doc["_id"]}
+        return await features.add_warnings({"created": created, "time_block_id": doc["_id"]}, None, "timeBlocking")
     except Exception as e:
         return tool_error(e)
 
@@ -2446,6 +2677,7 @@ async def get_labels() -> dict:
     """Get all labels with ids, for label_ids and filtering."""
     try:
         labels = await get_client().labels()
+        refs.remember("labels", labels)
         return {"count": len(labels), "labels": labels}
     except Exception as e:
         return tool_error(e)
@@ -2476,6 +2708,7 @@ async def get_goals(
     include_trackers: Annotated[
         bool, Field(description="True (default) = read the goals' trackers and show the latest value; one call per tracker, at most 10")
     ] = True,
+    raw: RawArg = False,
 ) -> dict:
     """Get all goals with status, check-ins and tracker progress.
     A goal's tracker is named by the key trackerProgress_<trackerId> on the
@@ -2484,14 +2717,19 @@ async def get_goals(
     /doc?id=<trackerId> (Full Access Token, verified 2026-12-01) and the
     response shows its latest value = the last pair in the tracker's
     history. Cost: one call for the goals plus one per tracker, at most 10
-    (tracker_reads; the rest are listed in trackers_not_read). Tasks are
-    linked to goals with g_in_<goalId> on the task; tasks created through
-    the API get no such link (verified 2026-12-01), and progress from tasks
-    is computed by the app when shown, not on the server."""
+    (tracker_reads; the rest are listed in trackers_not_read). status_text
+    gives the state in plain words (dream, not started, active, paused,
+    reached), and is_dream is true for a dream. Tasks are linked to goals
+    with g_in_<goalId> on the task (link_to_goal); progress from tasks is
+    computed by the app when shown, not on the server."""
     try:
         goals = await get_client().goals()
         goals = goals if isinstance(goals, list) else []
-        out: dict[str, Any] = {"count": len(goals), "goals": goals}
+        out: dict[str, Any] = {"count": len(goals), "goals": compact.docs(goals, "goal", raw=raw)}
+        if not raw:
+            for goal, shown in zip(goals, out["goals"]):
+                if isinstance(goal, dict):
+                    tools_goals.describe(goal, shown)
         if not include_trackers:
             return out
         wanted: list[tuple[int, str]] = []
@@ -2516,7 +2754,7 @@ async def get_goals(
                     doc = None
                     logger.warning("Tracker %s could not be read: %s", tid, type(exc).__name__)
                 seen[tid] = tracker_summary(tid, doc)
-            goals[gi].setdefault("tracker_progress", []).append(seen[tid])
+            out["goals"][gi].setdefault("tracker_progress", []).append(seen[tid])
         out["tracker_reads"] = reads
         if skipped:
             out["trackers_not_read"] = sorted(set(skipped))
@@ -2526,11 +2764,11 @@ async def get_goals(
 
 
 @mcp.tool(annotations=READONLY)
-async def get_reminders() -> dict:
+async def get_reminders(raw: RawArg = False) -> dict:
     """Get all server-side reminders, push notifications to the phone.
     Requires the Full Access Token."""
     try:
-        return {"reminders": await get_client().reminders()}
+        return {"reminders": compact.docs(await get_client().reminders(), "reminder", raw=raw)}
     except Exception as e:
         return tool_error(e)
 
@@ -2556,6 +2794,8 @@ async def set_reminder(
     (requires Marvin's mobile app for the notification)."""
     try:
         c = Chain()
+        past = past_time_warnings({"reminders": [{"time": time_unix_seconds}]})
+        extra = {"warnings": past} if past else {}
         if task_id:
             doc = await read_doc(c, task_id, "read the task")
             rid = tr.rid13()
@@ -2563,7 +2803,7 @@ async def set_reminder(
             await c.step("add to reminders", lambda: get_client().update_doc(task_id, make_setters({"reminders": new_list})))
             post = tr.server_m(task_id, rid, doc.get("title") or title or "", time_unix_seconds)
             await c.step("write the server entry", lambda: get_client().set_reminders([post]))
-            return {"reminder_id": rid, "task_id": task_id, "completed_steps": c.completed}
+            return {"reminder_id": rid, "task_id": task_id, "completed_steps": c.completed, **extra}
         if not title:
             return {"error": "A standalone reminder requires title."}
         reminder = {
@@ -2576,7 +2816,7 @@ async def set_reminder(
             "autoSnooze": False,
             "canTrack": False,
         }
-        return {"result": await get_client().set_reminders([reminder]), "reminder_id": reminder["reminderId"]}
+        return {"result": await get_client().set_reminders([reminder]), "reminder_id": reminder["reminderId"], **extra}
     except Exception as e:
         return tool_error(e)
 
@@ -2616,9 +2856,12 @@ async def create_event(
     note: Annotated[str | None, Field(description="Note (markdown)")] = None,
 ) -> dict:
     """Create a calendar event (experimental), synced by the app.
-    EXPERIMENTAL: Create a calendar event. Calendar sync happens in the
-    client — the Marvin app must be running on some device for the event to
-    sync onwards to an external calendar."""
+    The event exists in Marvin at once but reaches an external calendar
+    only when a Marvin app syncs, and only with two-way sync; with one-way
+    sync it stays in Marvin. With several apps open at the same time it can
+    be duplicated in the calendar (seen 2026-12-31). If the event must end
+    up in the external calendar, create it there instead and let Marvin
+    fetch it."""
     try:
         data: dict[str, Any] = {
             "title": title,
@@ -2668,6 +2911,7 @@ CAPABILITIES: list[tuple[str, list[tuple[str, str, str | None]]]] = [
     ("Tasks", [
         ("create_task", "Create a task: category, day, deadline, priority, frog 1-4, size, subtasks, clock time, own reminders, labels, estimate, note, sections, planned week/month, review date, backburner, reward points",
          "startDate/endDate, orbit/noAutoOrbit (set with update_task afterwards)"),
+        ("create_tasks", "Up to 20 tasks in one call: title, parent, day, deadline, priority, labels, estimate, note; can be repeated without duplicates", "clock time, reminders, subtasks, size and other fields (create_task, update_task)"),
         ("update_task", "Change title, note, day (moves the clock time's reminder as the app does), clock time, own reminders, size, subtasks (add, check off, rename), deadline, labels, estimate, sections, date fields, backburner, orbit, snooze, time block",
          "recurrence rules (update_recurring_task); completion (mark_done)"),
         ("set_priority", "Priority P1-P3/low (isStarred 3/2/1/-1) and dread/frog 1-4 on a task", None),
@@ -2698,17 +2942,23 @@ CAPABILITIES: list[tuple[str, list[tuple[str, str, str | None]]]] = [
         ("delete_notebook_page", "Delete a page; confirmation if it has text", "the last page in a notebook with a parent (delete_notebook)"),
     ]),
     ("Structure", [
-        ("get_categories", "The whole hierarchy of categories and projects", None),
+        ("get_categories", "The whole hierarchy of categories and projects; with include_mip also the Most Important Projects", None),
+        ("set_mip", "Mark or unmark a project as most important (MIP), also remove a deleted one that remains", "the app's limit on the number; the order (app); the first mark in an account without a list (app)"),
         ("get_children", "Direct children (open tasks, subprojects) of a category/project", "completed tasks; orphans; deeper levels in one call; does not filter hidden occurrences"),
         ("create_category_or_project", "Category or project with color, icon, labels, note; projects also day/deadline/priority/frog", "day/deadline/priority/frog on a category (structural rule); '#' in project titles"),
         ("update_category_or_project", "Labels, color, icon, note (page 1 if a notebook exists), parent, date fields, orbit; projects also day/deadline/priority/frog/size", "day/deadline/priority/frog/size on a category; completing projects (mark_project_done)"),
         ("convert_category_or_project", "Switch type project<->category in place, losslessly", "a category with subcategories -> project"),
-        ("get_labels", "All labels with id and group", "creating/editing labels (app)"),
-        ("get_goals", "All goals with status, check-ins and tracker progress (latest value, one call per tracker, at most 10)", "creating/editing goals (app); progress from tasks (computed in the app); linking a task to a goal"),
+        ("get_labels", "All labels with id and group", None),
+        ("create_label", "Create a label; if the name exists the existing one is returned", "renaming, recoloring, grouping and deleting (app); the very first label in an account (app)"),
+        ("get_goals", "All goals with status, check-ins and tracker progress (latest value, one call per tracker, at most 10); the state in plain words, dreams included", "progress from tasks (computed in the app)"),
+        ("save_goal", "Create a goal or dream, and change: title, reasons, finish line or ongoing, deadline, state (start, pause, resume, reached, dream)", "a dream's year and group, milestones, sections, check-ins, deleting a goal (app)"),
+        ("link_to_goal", "Link tasks, projects and categories to a goal, or remove the link", "habits and trackers (app)"),
     ]),
     ("Habits", [
-        ("list_habits", "All habits as documents: title, settings, history", "creating/editing habits (app)"),
-        ("get_habit", "The server's tracking record for one habit (full history)", "title/settings (list_habits)"),
+        ("list_habits", "All habits with title, mode, pause, settings and history", None),
+        ("get_habit", "The server's tracking record for one habit (full history), with title, mode and pause", "other settings (list_habits)"),
+        ("create_habit", "Create a habit: track (per day, week, month, weekdays, every N days, measured), build or quit", "cutting down to a limit, quarterly and yearly habits; the guide's answers, reminders and showing as a task; editing or deleting a habit (app)"),
+        ("pause_habit", "Pause a habit (to a day or until further notice) and resume it", "changing a running pause (resume first)"),
         ("record_habit", "Record or undo a habit, synced to the app", None),
     ]),
     ("Time", [
@@ -2731,11 +2981,16 @@ CAPABILITIES: list[tuple[str, list[tuple[str, str, str | None]]]] = [
         ("set_reminder", "Own reminder on a task in the app's form, or standalone", "clock time (update_task time)"),
         ("delete_reminder", "Delete reminders, also from the task's list with task_id", "the clock time's reminder (update_task time='')"),
     ]),
+    ("Helper note", [
+        ("get_helper_note", "The AI helper note at the top of a day (today to 6 days ahead)", "the user's own Day Notes"),
+        ("set_helper_note", "Write, replace (replace=true) or remove a day's helper note: text, 1-3 steps, tips", "seeing whether the user has turned helper notes off"),
+    ]),
     ("Calendar", [
-        ("create_event", "Calendar event (experimental), synced onwards by the app", "reading/editing events"),
+        ("create_event", "Calendar event (experimental), synced onwards by the app", "reading/editing events; reaching an external calendar without an app syncing two-way"),
     ]),
     ("Account and operations", [
         ("test_connection", "Check that the API token works", None),
+        ("get_features", "Which features are on in the account, with the settings for rollover, missed recurring tasks and automatic unscheduling", "turning features on or off (the user does it in the app); the phone app's own state"),
         ("get_account_info", "Account info (/me): email, tracking status, points balance", None),
         ("get_rate_limit_status", "Today's calls against the 1440/day budget and the time of the last call (all clients of the server)", "calls that bypass the server"),
         ("list_capabilities", "This overview", None),
@@ -2743,7 +2998,7 @@ CAPABILITIES: list[tuple[str, list[tuple[str, str, str | None]]]] = [
 ]
 
 CANNOT_VIA_MCP: list[str] = [
-    "Creating or editing labels, goals, habits, smart lists and strategies — the app",
+    "Creating or editing smart lists; turning features on or off; editing or deleting habits; deleting goals; renaming or deleting labels — the app",
     "Correcting occurrences that already exist after a rule change via the API — the API does not, and neither does saving in the app afterwards; the app's dialog does it on a rule change made there",
     "A reminder on a recurring task — set it in the app with the Reminders chip on an occurrence, tab Every ...; the MCP removes an occurrence's reminders when it deletes occurrences",
     "Clock time and frog on recurring tasks, recurring projects, attachments, the archive, day notes, webhooks — not supported",
@@ -2783,4 +3038,13 @@ async def list_capabilities() -> dict:
 
 # The notebook and recurring-task tools live in their own modules but are
 # registered on the same server. Imported last: the modules read names from here.
-from . import tools_notebooks, tools_recurring  # noqa: E402,F401
+from . import (  # noqa: E402,F401
+    features,
+    shared_lists,
+    tools_batch,
+    tools_goals,
+    tools_habits,
+    tools_helper_note,
+    tools_notebooks,
+    tools_recurring,
+)

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime
@@ -16,6 +17,7 @@ from typing import Any
 
 import httpx
 
+from . import retry as rt
 from .config import MARVIN_API_BASE, TIMEZONE, Settings
 from .ratelimit import RateLimiter
 
@@ -37,18 +39,40 @@ FULL_ACCESS_ENDPOINTS = {
 
 
 # Creating calls use the limiter's shorter spacing (1.1 s); everything else
-# waits 3.1 s.
-CREATE_ENDPOINTS = frozenset({"/addTask", "/addProject", "/addEvent", "/doc/create"})
+# waits 3.1 s. /doc/create moved to 3.1 s in 1.10.0: with 1.1 s one chain got
+# six 500s and a 429 within 8 s (2026-12-31).
+CREATE_ENDPOINTS = frozenset({"/addTask", "/addProject", "/addEvent"})
 
 
 class MarvinError(Exception):
     """Error from Marvin's API, with no sensitive details."""
 
     status: int | None = None
+    # True when a write may have gone through in spite of the error.
+    outcome_unknown: bool = False
 
 
 class MarvinRateLimited(MarvinError):
     """Marvin responded 429 — the limiter has entered its cool-down."""
+
+    pause_s: float = 0.0
+    # True for HTTP 429: the call was refused and nothing was done. False for
+    # a 200 response with too_many_requests, which comes from the database
+    # behind the API.
+    refused: bool = True
+
+
+def with_text(exc: MarvinError, text: str, *, unknown: bool) -> MarvinError:
+    """The same error with an explanation added last."""
+    new = MarvinError(f"{str(exc).rstrip()} - {text}")
+    new.status = exc.status
+    new.outcome_unknown = unknown
+    return new
+
+
+UNKNOWN_TEXT = (
+    "unknown whether anything was written. Read first whether the change is there; repeat the call only if it is not."
+)
 
 
 # Response headers that may be logged on a 429 (never cookies or anything
@@ -81,7 +105,7 @@ class MarvinClient:
         self._limiter = limiter
         self._http = httpx.AsyncClient(
             base_url=MARVIN_API_BASE,
-            timeout=30.0,
+            timeout=rt.HTTP_TIMEOUT_S,
             transport=transport,
         )
 
@@ -124,6 +148,59 @@ class MarvinClient:
         force_full_access: bool = False,
         expect_json: bool = True,
         extra_headers: dict | None = None,
+        policy: str | None = None,
+        retry_429: bool = True,
+    ) -> Any:
+        """One call with retries per retry.py. `policy` overrides the
+        endpoint's: 'caller' = the caller handles 500/503 itself. `retry_429`
+        False = a 429 goes straight to the caller."""
+        policy = policy or rt.policy_for(method, endpoint)
+        scope = rt.current_scope()
+        failures = 0
+        while True:
+            try:
+                return await self._request_once(
+                    method, endpoint, params=params, json=json, is_create=is_create,
+                    force_full_access=force_full_access, expect_json=expect_json,
+                    extra_headers=extra_headers,
+                )
+            except MarvinRateLimited as exc:
+                may_repeat = policy in ("read", "safe") or (
+                    exc.refused and (policy == "caller" or rt.in_chain.get()))
+                if not (retry_429 and may_repeat and not scope.waited_429 and scope.may_start_in(exc.pause_s)):
+                    raise
+                scope.waited_429 = True  # the limiter holds the pause before the next attempt
+            except MarvinError as exc:
+                if policy == "caller":
+                    raise
+                if policy == "unsafe":
+                    if exc.outcome_unknown or exc.status in rt.RETRY_STATUSES:
+                        raise with_text(exc, UNKNOWN_TEXT, unknown=True) from None
+                    raise
+                if exc.status not in rt.RETRY_STATUSES or not await self._retry_pause(scope, failures):
+                    raise
+                failures += 1
+                logger.warning("Marvin %s on %s - attempt %d", exc.status, endpoint, failures + 1)
+
+    @staticmethod
+    async def _retry_pause(scope: rt.CallScope, failures: int) -> bool:
+        """Waits before the next attempt; False when the attempts or the time are spent."""
+        if failures >= len(rt.RETRY_PAUSES_S) or not scope.may_start_in(rt.RETRY_PAUSES_S[failures]):
+            return False
+        await asyncio.sleep(rt.RETRY_PAUSES_S[failures])
+        return True
+
+    async def _request_once(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        params: dict | None = None,
+        json: Any | None = None,
+        is_create: bool | None = None,
+        force_full_access: bool = False,
+        expect_json: bool = True,
+        extra_headers: dict | None = None,
     ) -> Any:
         if is_create is None:
             is_create = endpoint in CREATE_ENDPOINTS
@@ -137,9 +214,12 @@ class MarvinClient:
                 method, endpoint, params=params, json=json, headers=headers
             )
         except httpx.RequestError as exc:
-            raise MarvinError(
-                f"Network error talking to Marvin: {type(exc).__name__}"
-            ) from None
+            err = MarvinError(f"Network error talking to Marvin: {type(exc).__name__}")
+            # Without a connection nothing was sent; otherwise the server may
+            # have carried out the call.
+            err.outcome_unknown = rt.policy_for(method, endpoint) != "read" and not isinstance(
+                exc, (httpx.ConnectError, httpx.ConnectTimeout))
+            raise err from None
         if resp.status_code == 429:
             retry_after = None
             try:
@@ -155,10 +235,12 @@ class MarvinClient:
                 endpoint, secs, shown,
                 sorted(k for k in resp.headers if k.lower() not in SAFE_429_HEADERS),
             )
-            raise MarvinRateLimited(
+            limited = MarvinRateLimited(
                 f"Marvin responded 429 (Too many requests) on {endpoint}; "
                 f"all Marvin calls are paused for {secs:.0f}s."
             )
+            limited.pause_s = secs
+            raise limited
         if resp.status_code >= 400:
             # The response body can contain useful error info but never tokens.
             body = resp.text[:300]
@@ -195,10 +277,13 @@ class MarvinClient:
             logger.warning(
                 "Marvin 200 with too_many_requests on %s - all calls paused %.0fs", endpoint, secs
             )
-            raise MarvinRateLimited(
+            limited = MarvinRateLimited(
                 f"Marvin responded 200 with too_many_requests on {endpoint} (treated as 429); "
                 f"all Marvin calls paused {secs:.0f}s."
             )
+            limited.pause_s = secs
+            limited.refused = False
+            raise limited
         if method.upper() == "GET" and endpoint == "/doc" and err == "not_found":
             return
         raise MarvinError(f"Marvin responded 200 with an error on {endpoint}: {err} {reason}".rstrip())
@@ -219,10 +304,54 @@ class MarvinClient:
         )
 
     async def mark_done(self, item_id: str) -> dict:
-        return await self.request(
-            "POST",
+        """/markDone awards points and creates the next After completion
+        occurrence, so a 500/503 is repeated only when reading the task back
+        shows that it is still open."""
+        return await self._write_with_check(
             "/markDone",
-            json={"itemId": item_id, "timeZoneOffset": local_tz_offset_minutes()},
+            {"itemId": item_id, "timeZoneOffset": local_tz_offset_minutes()},
+            item_id,
+            lambda doc: doc.get("done") is True,
+        )
+
+    async def _write_with_check(self, endpoint: str, body: dict, doc_id: str, is_written) -> Any:
+        """A write repeated after 500/503 only if the document, read with
+        /doc, shows that it did not go through. If it did, the document is
+        returned. If it cannot be read the outcome is unknown."""
+        scope = rt.current_scope()
+        failures = 0
+        while True:
+            try:
+                return await self.request("POST", endpoint, json=body, policy="caller")
+            except MarvinRateLimited:
+                raise
+            except MarvinError as exc:
+                transient = exc.status in rt.RETRY_STATUSES
+                # A retry can meet a conflict if the first attempt was written after all.
+                if not (transient or exc.outcome_unknown or failures):
+                    raise
+                if not self.has_full_access:
+                    raise with_text(exc, UNKNOWN_TEXT, unknown=True) from None
+                may_retry = await self._retry_pause(scope, failures)
+                try:
+                    doc = await self.get_doc(doc_id)
+                except MarvinError:
+                    raise with_text(exc, UNKNOWN_TEXT, unknown=True) from None
+                if isinstance(doc, dict) and "error" not in doc and is_written(doc):
+                    logger.warning("%s answered with an error but the write is there (read back)", endpoint)
+                    return doc
+                if not (transient and may_retry):
+                    text = "read back: the change is not there." if transient else UNKNOWN_TEXT
+                    raise with_text(exc, text, unknown=not transient) from None
+                failures += 1
+
+    async def add_task_once(self, data: dict) -> dict:
+        """/addTask with an own _id. If the id already exists nothing is
+        changed: the server answers with the existing task and
+        `alreadyExisted: true` (verified 2027-01-01). A new attempt is
+        therefore safe after a 500 too."""
+        return await self.request(
+            "POST", "/addTask", json=data, extra_headers={"X-Auto-Complete": "false"}, policy="safe"
         )
 
     async def add_project(self, data: dict) -> dict:
@@ -243,8 +372,8 @@ class MarvinClient:
     async def add_event(self, data: dict) -> dict:
         return await self.request("POST", "/addEvent", json=data)
 
-    async def get_doc(self, doc_id: str) -> Any:
-        return await self.request("GET", "/doc", params={"id": doc_id})
+    async def get_doc(self, doc_id: str, *, retry_429: bool = True) -> Any:
+        return await self.request("GET", "/doc", params={"id": doc_id}, retry_429=retry_429)
 
     async def update_doc(self, item_id: str, setters: list[dict]) -> dict:
         return await self.request(
@@ -252,7 +381,13 @@ class MarvinClient:
         )
 
     async def create_doc(self, doc: dict) -> dict:
-        return await self.request("POST", "/doc/create", json=doc)
+        """With an own _id the document is read back after a 500/503 before it
+        is created again; without an _id a new attempt is unsafe and not made."""
+        doc_id = doc.get("_id")
+        if not doc_id:
+            return await self.request("POST", "/doc/create", json=doc)
+        return await self._write_with_check(
+            "/doc/create", doc, doc_id, lambda found: found.get("createdAt") == doc.get("createdAt"))
 
     async def delete_doc(self, item_id: str) -> Any:
         """A 404 "Item not found" counts as already deleted: /doc/delete
@@ -279,13 +414,13 @@ class MarvinClient:
             "GET", "/todayItems", params={"date": date or local_today()}
         )
 
-    async def done_items(self, date: str | None = None) -> list:
+    async def done_items(self, date: str | None = None, *, retry_429: bool = True) -> list:
         # Documented in the help center since 2026-10-04 (API changelog;
         # live-tested 2026-08-30): lists completed tasks whose `day` is the
         # date. Filters on day, not doneAt — see get_done_items. The limited
         # API token is sufficient.
         return await self.request(
-            "GET", "/doneItems", params={"date": date or local_today()}
+            "GET", "/doneItems", params={"date": date or local_today()}, retry_429=retry_429
         )
 
     async def due_items(self, by: str | None = None) -> list:
@@ -301,11 +436,11 @@ class MarvinClient:
             "GET", "/todayTimeBlocks", params={"date": date or local_today()}
         )
 
-    async def categories(self) -> list:
-        return await self.request("GET", "/categories")
+    async def categories(self, *, retry_429: bool = True) -> list:
+        return await self.request("GET", "/categories", retry_429=retry_429)
 
-    async def labels(self) -> list:
-        return await self.request("GET", "/labels")
+    async def labels(self, *, retry_429: bool = True) -> list:
+        return await self.request("GET", "/labels", retry_429=retry_429)
 
     async def goals(self) -> list:
         return await self.request("GET", "/goals")

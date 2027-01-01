@@ -1,8 +1,8 @@
-"""Composite tools: steps with one retry and an account of what was done.
+"""Composite tools: steps with an account of what was done.
 
-Marvin's server sporadically answers 500 on /doc/update and 429 under load.
-A step that gets such an answer is retried once; if it fails again the
-chain stops and the error says which steps were already completed.
+Since 1.10.0 the client does the retries (retry.py); it knows which calls are
+safe to repeat. If a step still fails the chain stops and the error says
+which steps were already completed.
 """
 
 from __future__ import annotations
@@ -10,7 +10,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Awaitable, Callable
 
-from .client import MarvinError, MarvinRateLimited
+from . import retry as rt
+from .client import MarvinError
 from .ratelimit import DailyBudgetExceeded, QueueTimeout
 
 # Extra wait between cleaning up reminders and the deletion. Verified
@@ -19,12 +20,6 @@ from .ratelimit import DailyBudgetExceeded, QueueTimeout
 # so 2.0 s extra gives >= 5.1 s; lower values are untested. Defined in one
 # place.
 DELETE_SYNC_PAUSE_S = 2.0
-
-
-def is_retryable(exc: Exception) -> bool:
-    if isinstance(exc, MarvinRateLimited):
-        return True
-    return isinstance(exc, MarvinError) and "responded 500" in str(exc)
 
 
 class ChainError(MarvinError):
@@ -40,6 +35,8 @@ class ChainError(MarvinError):
             "completed_steps": self.completed,
             "failed_step": self.failed,
         }
+        if self.outcome_unknown:
+            out["write_outcome"] = "unknown"
         out.update(self.extra)
         return out
 
@@ -50,19 +47,22 @@ class Chain:
         self.extra: dict[str, Any] = {}
 
     async def step(self, name: str, fn: Callable[[], Awaitable[Any]]) -> Any:
-        for attempt in (1, 2):
-            try:
-                result = await fn()
-            except (MarvinError, DailyBudgetExceeded, QueueTimeout) as exc:
-                if attempt == 1 and is_retryable(exc):
-                    continue
-                done = ", ".join(self.completed) or "none"
-                raise ChainError(
-                    f"Step '{name}' failed: {exc}. Completed steps: {done}.",
-                    self.completed, name, self.extra,
-                ) from None
-            self.completed.append(name)
-            return result
+        token = rt.in_chain.set(True)
+        try:
+            result = await fn()
+        except (MarvinError, DailyBudgetExceeded, QueueTimeout) as exc:
+            done = ", ".join(self.completed) or "none"
+            err = ChainError(
+                f"Step '{name}' failed: {exc}. Completed steps: {done}.",
+                self.completed, name, self.extra,
+            )
+            err.status = getattr(exc, "status", None)
+            err.outcome_unknown = getattr(exc, "outcome_unknown", False)
+            raise err from None
+        finally:
+            rt.in_chain.reset(token)
+        self.completed.append(name)
+        return result
 
     async def pause(self, seconds: float) -> None:
         if seconds > 0:

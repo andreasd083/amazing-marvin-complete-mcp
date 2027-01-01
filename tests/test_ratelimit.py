@@ -103,7 +103,7 @@ async def test_only_create_endpoints_get_short_interval(settings, monkeypatch):
     """/doc/update, /markDone and deletions wait the full interval; only creates are short."""
     from marvin_mcp.client import CREATE_ENDPOINTS, MarvinClient
 
-    assert CREATE_ENDPOINTS == {"/addTask", "/addProject", "/addEvent", "/doc/create"}
+    assert CREATE_ENDPOINTS == {"/addTask", "/addProject", "/addEvent"}
     seen: list[bool] = []
 
     class Spy(RateLimiter):
@@ -119,7 +119,7 @@ async def test_only_create_endpoints_get_short_interval(settings, monkeypatch):
     await client.request("POST", "/markDone", json={})
     await client.create_doc({"db": "Tasks"})
     await client.request("POST", "/addTask", json={})
-    assert seen == [False, False, False, True, True]
+    assert seen == [False, False, False, False, True]
     await client.aclose()
 
 

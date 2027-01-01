@@ -155,12 +155,12 @@ async def test_read_profile_item_failure_falls_back_and_is_cached_briefly(settin
     assert await profile.rollover_state() == "unknown"
     assert await profile.day_start_minutes() == 0
     assert await profile.rollover_state() == "unknown"
-    assert len(seen) == 2
+    assert len(seen) == 6  # two settings, three attempts each (1.10.0)
     monkeypatch.setattr(profile, "FAILURE_TTL_S", -1)
     profile.reset()
     await profile.day_start_minutes()
     await profile.day_start_minutes()
-    assert len(seen) == 4
+    assert len(seen) == 12
 
 
 async def test_no_full_access_token_makes_no_profile_reads(tmp_path, real_profile_reads):

@@ -11,7 +11,7 @@ import pytest
 
 from marvin_mcp import server
 from marvin_mcp.config import Settings
-from marvin_mcp import ratelimit
+from marvin_mcp import ratelimit, retry
 
 
 @pytest.fixture(autouse=True)
@@ -19,6 +19,7 @@ def fast_ratelimit(monkeypatch):
     """Short intervals in tests so they run fast; the logic is the same."""
     monkeypatch.setattr(ratelimit, "CALL_INTERVAL_S", 0.02)
     monkeypatch.setattr(ratelimit, "CREATE_INTERVAL_S", 0.01)
+    monkeypatch.setattr(retry, "RETRY_PAUSES_S", (0.0, 0.0))
 
 
 @pytest.fixture
@@ -76,6 +77,26 @@ def no_profile_reads(monkeypatch):
 
     monkeypatch.setattr(profile, "read_profile_item", absent)
     profile.reset()
+
+
+@pytest.fixture(autouse=True)
+def no_reference_checks(monkeypatch):
+    """Parent and labels are not checked in the older tests, whose mocks lack
+    /categories and /labels. The 1.10.0 tests use real_refs."""
+    from marvin_mcp import refs
+
+    async def ok(parent_id=None, label_ids=None, *, creating=False):
+        return []
+
+    monkeypatch.setattr(refs, "check", ok)
+    refs.reset()
+
+
+@pytest.fixture
+def real_refs(monkeypatch):
+    from marvin_mcp import refs
+
+    monkeypatch.setattr(refs, "check", refs._real_check)
 
 
 @pytest.fixture

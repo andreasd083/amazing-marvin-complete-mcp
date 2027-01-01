@@ -16,7 +16,7 @@ from typing import Annotated, Any
 from pydantic import Field
 
 from . import taskreminders as tr
-from .chain import Chain
+from .chain import Chain, ChainError
 from .client import MarvinError
 from .notes import protect_markdown, protection_note
 from .server import (
@@ -33,6 +33,8 @@ from .server import (
 )
 
 SEARCH_MAX_FETCHES = 20
+# Longest text that update_notebook_page returns when it is overwritten.
+PREVIOUS_TEXT_MAX = 4000
 _page_text: dict[str, tuple[Any, str, str]] = {}  # page_id -> (updatedAt, title, text)
 RESET_HOOKS.append(_page_text.clear)
 
@@ -357,7 +359,18 @@ async def delete_notebook(
     experimental by Marvin); the shape is matched against app 1.71."""
     try:
         c = Chain()
-        nb, pages = await load_notebook(c, notebook_id)
+        try:
+            nb, pages = await load_notebook(c, notebook_id)
+        except MarvinError as exc:
+            if exc.status != 404:
+                raise
+            # /notebook has answered 404 for a notebook that existed (2027-01-01); /doc decides.
+            doc = await get_client().get_doc(notebook_id)
+            if not (isinstance(doc, dict) and doc.get("error") == "not_found"):
+                return {"error": "Marvin first answered that the notebook does not exist, but it does. Nothing was "
+                                 "changed; run the tool again.", "notebook_id": notebook_id}
+            return {"notebook_id": notebook_id, "already_absent": True, "completed_steps": [],
+                    "note": "The notebook does not exist: already deleted, or a wrong id. Nothing was changed."}
         parent = nb.get("parentId")
         has_text = any((p.get("note") or "").strip() for p in pages)
         need_confirm = (parent and len(pages) > 1) or (not parent and has_text)
@@ -377,8 +390,15 @@ async def delete_notebook(
         await c.step("delete notebook", lambda: get_client().delete_doc(notebook_id))
         out: dict[str, Any] = {"deleted": notebook_id, "pages_deleted": [p["_id"] for p in pages]}
         if parent and saved:
-            await c.step("write back note", lambda: get_client().update_doc(parent, make_setters({"note": saved})))
-            out["note_written_back_to"] = parent
+            try:
+                await c.step("write back note", lambda: get_client().update_doc(parent, make_setters({"note": saved})))
+                out["note_written_back_to"] = parent
+            except ChainError as exc:
+                if exc.status != 404:
+                    raise
+                # The project is deleted: the notebook is gone and there is nowhere to write.
+                out["warnings"] = [f"The project or category {parent} no longer exists, so page 1's text could not be "
+                                   "written back. It is in saved_text."]
         if saved is not None:
             out["saved_text"] = saved
         out["completed_steps"] = c.completed
@@ -468,9 +488,12 @@ async def update_notebook_page(
     rank: Annotated[int | None, Field(description="New order (lowest rank = page 1)")] = None,
     move_to_notebook_id: Annotated[str | None, Field(description="Move the page to this notebook")] = None,
     move_to_parent_id: Annotated[str | None, Field(description="Move the page to a project's or category's notebook (created if needed)")] = None,
+    confirm: Annotated[bool, Field(description="True = replace a text that is too long to be returned in the response")] = False,
 ) -> dict:
     """Change a page's text, title, order or section, or move it.
-    text replaces, append adds at the end; '- ' at the start of a line is
+    text replaces; the old text is returned in previous_text. If it is over
+    4,000 characters nothing is written until confirm=true. append adds at
+    the end; '- ' at the start of a line is
     written as '* '. New text shows up immediately in an open client. Move:
     the section does not follow (sectionId null). The first page of a
     notebook with a parent is not moved out — it is the parent's note.
@@ -504,6 +527,14 @@ async def update_notebook_page(
             if section_id and section_id not in {x.get("id") for x in nb.get("sections") or []}:
                 return {"error": f"Section {section_id!r} does not exist in the notebook."}
             fields["sectionId"] = section_id or None
+        old = page.get("note") or ""
+        replaces = text is not None and bool(old.strip()) and old.strip() not in (fields["note"] or "")
+        if replaces and len(old) > PREVIOUS_TEXT_MAX and not confirm:
+            return {"needs_confirm": True, "page": {"id": page_id, "title": page.get("title"), "chars": len(old),
+                    "first_line": first_line(old)}, "message": (
+                        "Nothing has been changed. The old text is too long to be returned in the response and Marvin "
+                        "keeps no earlier version: read it with get_notebook if it is needed, and run again with "
+                        "confirm=true. append adds without replacing.")}
         moving = bool(move_to_notebook_id or move_to_parent_id)
         if moving:
             if nb.get("parentId") and is_first:
@@ -523,6 +554,15 @@ async def update_notebook_page(
             return {"error": "Nothing to change was given."}
         result = await c.step("write page", lambda: get_client().update_doc(page_id, make_setters(fields)))
         out: dict[str, Any] = {"updated": result, "completed_steps": c.completed}
+        # The old text is only given in the response, never in the log.
+        if replaces:
+            msg = f"The page's earlier text ({len(old)} characters) was replaced; Marvin keeps no earlier version."
+            if len(old) <= PREVIOUS_TEXT_MAX:
+                out["previous_text"] = old
+                msg += " It is in previous_text: write it back with text=... if this was a mistake."
+            else:
+                msg += f" It is too long to return here. It began: {first_line(old)}"
+            out["warnings"] = [msg]
         if notes:
             out["notes"] = notes
         return out

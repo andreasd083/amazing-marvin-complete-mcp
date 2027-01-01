@@ -17,6 +17,7 @@ from pydantic import Field
 
 from . import chain as chainmod
 from . import recurrence as rec
+from . import refs
 from . import taskreminders as tr
 from .chain import Chain
 from .client import MarvinError
@@ -191,7 +192,7 @@ async def create_recurring_task(
     custom: Annotated[str | None, Field(description="custom: an RRULE string, e.g. 'RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=FR'")] = None,
     starts_on: Annotated[str | None, Field(description="Starts on YYYY-MM-DD; defaults to today")] = None,
     ends_on: Annotated[str | None, Field(description="Stop repeating on YYYY-MM-DD")] = None,
-    create_occurrences: Annotated[AheadArg | None, Field(description="Create occurrences: default (the account's default) or 0/1/3/7/14/30 days ahead. The account default applies per type (the app's 'Use my default', seen 2026-12-01/02): Daily and Every 1 day 15, X times/week and Every X days 30; Monthly seen both as 30 and as 'next one only'; After completion has no window")] = None,
+    create_occurrences: Annotated[AheadArg | None, Field(description="Create occurrences: default (the account's default) or 0/1/3/7/14/30 days ahead. The account default is on the day, unless the account has 'Create occurrences ahead of time' on (rtSettings.createAhead). With it on per type (seen 2026-12-01/02): Daily and Every 1 day 15, X times/week and Every X days 30; Monthly seen both as 30 and as 'next one only'; After completion has no window")] = None,
     if_you_miss_one: Annotated[MissArg | None, Field(description="If you miss one; default = the account's setting")] = None,
     hard_deadline_days: Annotated[int | None, Field(description="Hard deadline: days after the occurrence's day", ge=0, le=365)] = None,
     only_weekdays: Annotated[bool | None, Field(description="Only on weekdays (Mon-Fri), only for the types the dialog offers it on. A month day on a weekend is moved to Friday (verified); every_x_days then counts in weekdays (inferred)")] = None,
@@ -240,6 +241,7 @@ async def create_recurring_task(
             doc["subtasks"] = subs
         if rec.is_words_custom(doc):
             notes.append("Custom rule is not an RRULE: check the interpretation under Understood as in the app's dialog.")
+        notes += await refs.check(parent_id or None, label_ids, creating=True)
         c = Chain()
         await c.step("create the recurring task", lambda: get_client().create_doc(doc))
         out: dict[str, Any] = {"recurring_task_id": gid, "type": doc["type"]}
@@ -377,6 +379,7 @@ async def update_recurring_task(
             notes.append("Lowered Create occurrences: via the API nothing is removed, not even at the next generation. The app's dialog removes untouched upcoming occurrences when the lowering is saved there; confirm=true does the same.")
         if not fields and not raw:
             return {"error": "Nothing to change was given."}
+        notes += await refs.check(parent_id, label_ids)
         result = await c.step("write the recurring task", lambda: get_client().update_doc(recurring_task_id, build_setters(fields, raw)))
         invalidate_missed_mode(recurring_task_id)
         notes.append("Existing occurrences are not corrected after a rule change via the API.")

@@ -3,9 +3,9 @@
 Marvin's documented limits (help center, Getting started with the Marvin
 API, read 2026-10-11): "No bursts faster than 1 request every 3 seconds",
 bulk creation at 1 per second, 1440 calls per day on average, and every call
-counts. Only creating calls (/addTask, /addProject, /addEvent, /doc/create)
-use the short 1.1 s spacing; everything else - reads, /doc/update,
-/markDone, deletions - waits 3.1 s. The spacing is set by the kind of the
+counts. Only creating calls (/addTask, /addProject, /addEvent) use the short
+1.1 s spacing; everything else - reads, /doc/create (since 1.10.0),
+/doc/update, /markDone, deletions - waits 3.1 s. The spacing is set by the kind of the
 call about to be made, counted from the previous call.
 
 The limiter is global for the whole server process: a single asyncio-locked

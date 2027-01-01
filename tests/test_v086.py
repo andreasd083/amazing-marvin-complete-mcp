@@ -110,7 +110,7 @@ async def test_failure_on_child_leaves_project_open(settings):
     code = (await server.mark_project_done.fn(project_id="P"))["confirm_code"]
     s.log.clear()
     s.n = 0
-    s.fail = {3, 4}  # the second /markDone, and its retry
+    s.fail = set(range(3, 12))  # the second /markDone, also the check read
     out = await server.mark_project_done.fn(project_id="P", confirm_code=code)
     assert out["failed_step"] == "mark done t2" and out["children_done"] == ["t1"]
     assert not [x for x in s.calls("/doc/update") if x[2].get("itemId") == "P"]
@@ -128,7 +128,7 @@ async def test_delete_task_childless_project_reports_notebook(settings):
     routes, _ = project_routes({**PROJ, "notebookId": "nb_x"}, kids=())
     s = init(settings, routes)
     out = await server.delete_task.fn(item_id="P")
-    assert [x[1] for x in s.log] == ["/doc", "/children", "/doc/delete"]
+    assert [x[1] for x in s.log] == ["/doc", "/children", "/doc/delete", "/doc"]  # last the MIP list (1.10.0)
     assert out["notebook_left"] == "nb_x" and "delete_notebook" in out["note"]
 
 

@@ -30,7 +30,8 @@ class Scripted:
         self.routes = routes
         self.fail = set()
         if fail_at is not None:
-            self.fail = {fail_at, fail_at + 1} if persistent else {fail_at}
+            # Persistent: also the retries and check reads of the client (1.10.0).
+            self.fail = set(range(fail_at, fail_at + 9)) if persistent else {fail_at}
         self.status = status
         self.n = 0
         self.log: list[tuple[str, str, dict]] = []
