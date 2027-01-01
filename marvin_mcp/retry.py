@@ -11,7 +11,7 @@ Marvin sometimes answers 500 or 503, and 429 when calls come too fast.
   that "the write is all or nothing, so it's safe to retry" (API endpoints
   page, read 2027-01-01). /doc/create with an own _id reads the document
   back before a new attempt.
-- Unsafe write (/addTask, /addProject, /addEvent, /updateHabit, points, time
+- Unsafe write (/addTask without an own _id, /addProject, /addEvent, /updateHabit, points, time
   tracking): no new attempt on 500/503; the error says that the outcome is
   unknown. /markDone reads the task back first (client.mark_done).
 

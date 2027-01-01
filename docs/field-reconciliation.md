@@ -390,3 +390,96 @@ and Windows apps on 2026-12-02). One measurement per step unless stated.
 | `/addTask` with a repeat in the title | "water daily" is stored verbatim; no recurring task is created | read |
 | `/categories` | leaves out completed projects | read |
 | `unmark_done` and `day`, full chain | never a day → `mark_done` → `unmark_done` gives `day` "unassigned" with stamps on done, doneAt and day; with Day Starts At the day stamp written by `mark_done`'s correction (within 2 min of `doneAt`) does not count as a user-set day | read (the chain); the correction case unit-tested |
+
+## 1.10.0 — Marvin 1.73 (2026-12-31 and 2027-01-01)
+
+Measured against a Marvin test account. "Read" = read in the API's response or
+in the stored document. "Fault injected" = the real call was made or held back
+and the answer replaced with a 500 or 503 on the way in. The help pages
+`api-endpoints`, `api-data-types`, `api-changelog`, `rollover-scheduled-tasks`
+and `stop-recurring-tasks-from-piling-up` were read on 2027-01-01.
+
+### Retries, references and limits
+
+| Case | Behavior in 1.10.0 | Level |
+|---|---|---|
+| 500 on a read, 503 on `/doc/update`, 429 on a read | two new attempts after 2 and 5 s; one 60 s pause per tool call | read, Marvin gave the errors itself |
+| `/doc/create`, `/markDone` with 500 or 503 | the document is read back; written = no new attempt, not written = one more | fault injected, both cases |
+| `/addTask` with an own `_id` and a 500 after the write | repeated; the answer is the existing task, no duplicate | fault injected |
+| `/addTask` with an own `_id`, sent twice | the existing task and `alreadyExisted: true`; a deleted task's id can be used again | read |
+| `/doc/create` at 1.1 s: six 500s and a 429 within 8 s | 3.1 s | read (the errors), inferred (that the spacing was the cause) |
+| `/updateHabit` with 500 | not repeated, `write_outcome: "unknown"` | unit-tested |
+| Network error after a write was sent | `write_outcome: "unknown"` | unit-tested |
+| Unknown parent or label | rejected, nothing written | read |
+| The parent cannot be read, or no Full Access Token | the write is made, with a note | unit-tested |
+| `/doc/update` on a missing document | 404 "Item not found" | read |
+| `/notebook` answered 404 once for a notebook that existed | `delete_notebook` confirms with `/doc` | read, once |
+| A write of the value already stored | the revision is unchanged | read |
+
+A parent deleted in the app is accepted for up to an hour (cached ids).
+
+### Fields left out of compact read responses
+
+The rule is a block list: an unknown field is kept. `_id`, `title`, `db`,
+`type`, `parentId` and `done` are always kept when present. Empty values are
+left out, except a habit's `isPositive`, `target` and `history` and a goal's
+`hasEnd`, where false, 0 and empty mean something.
+
+| Field | Items | Reason |
+|---|---|---|
+| `_rev`, `fieldUpdates`, `updatedAt` | all | revision and conflict stamps for the sync |
+| `masterRank` | tasks, projects | order in the Master List; the day's `rank` is kept |
+| `onboard`, `imported`, `restoredAt` | all | how the item came to be |
+| `generatedAt`, `echoedAt`, `echoId`, `recurring` | tasks | when and how the occurrence was created; `recurringTaskId` and `echo` are kept |
+| `timeZoneOffset`, `doneTz` | tasks | timezone of the write; `doneAt` is epoch |
+| `calURL`, `calData`, `etag` | tasks | the calendar sync's own data; `calId` is kept |
+| `email` | tasks | the HTML source of a mailed task; the text is in `note` |
+| `firstOrbitDate`, `pinId` | tasks | bookkeeping; `orbit` and `isPinned` are kept |
+| `firstScheduled` | tasks, projects | only when "unassigned" or the same as `day` |
+| `snooze`, `autoSnooze`, `bugMeInterval`, `autoSnoozeChosen`, `remind` | tasks | how the phone repeats a notification |
+| `marvinPoints`, `mpNotes` | tasks | kudos per task; the sum is in `get_kudos` |
+| `g_rank_<goal>` | tasks | order within the goal; `g_in_` and `g_sec_` are kept |
+| `subtasks.<id>._id`, `.snooze`, `.autoSnooze` | subtasks | the id is the key |
+| `color`, `icon`, `habitDayDisplay`, `bugMeInterval`, `webNotifications` | habits | looks and notification settings |
+| `userId`, `timeZoneOffset`, `nextShareAt`, `nextReminderAt`, `shareEmails` | `get_habit` | the server's account fields |
+| `color`, a single nameless section | goals | looks; the default section |
+| `UserId`, `Count`, `token`, `snooze`, `autoSnooze`, `bugMe`, `canTrack`, `sound` | reminders | account fields and how the notification repeats |
+
+### How Marvin 1.73 stores it
+
+| Thing | Storage | Level |
+|---|---|---|
+| Labels | ProfileItems `strategySettings.labels`, `val` = `[{_id, color, title}]` | read |
+| Most Important Projects | ProfileItems `MIP`, `val` = project ids; a deleted id remains. The data types page says "This will probably change in the future" | read |
+| Goal | db `Goals`; `status` `pending`, `active`, `paused`, `done` or `backburner` (= dream); `hasEnd` with `kind` `finish`/`ongoing`; `dueDate` a date, `""` or, when ongoing, `null`; `motivations` the reasons | read |
+| Goal, transitions | start: `startedAt`. Pause: `pausedAt`, `pausedFrom`. Resume: back to `pausedFrom`, `pausedTotal` grows. Reached: `doneAt`. Dream: `committed: false` | read |
+| Goal, allowed transitions | which ones the app allows has not been read; the tool's list is narrow on purpose | inferred |
+| Habit | db `Habits`; `habitMode` `track`, `build` or `reduce` (quit = `reduce`, `isPositive: false`, `target: 0`); `intervalDays` for every N days; `askOn` 1-7, 1 = Monday | read |
+| Habit, pause | `habitPauses: [{from, until, reason?}]`, `until: null` = no end; resuming sets `until` to today | read |
+| Habit, forms not read | periods `quarter` and `year`, cutting down to at most N, build and quit on other periods than every day. Not offered | not read |
+| Helper note | ProfileItems `aiDayNote.<mon...sun>`, `val` = `{date, text, from, steps, stuck, oneLine?, doneMessage?, writtenAt}`, removed = `null` | read |
+| Feature | ProfileItems `strategies.<name>`, true/false; missing until it is set | read |
+| `rtSettings.missedMode` | `carry` = Keep just one, `stack` = Keep them all, `skip` = Only the current one; applies to recurring tasks without a mode of their own. Whether older accounts have the key is untested | read |
+
+`End Dates`, `Review Date`, `Reward Tasks` and `Size` lacked a document in the
+test account and were off. Whether that holds elsewhere is not known, so the
+warning says "may be off". The pairing of fields and features
+(`features.FIELD_FEATURES`) follows the features' names and is inferred.
+
+### Shared lists
+
+`create_label` and `set_mip` read the list, change their own entry, write,
+compare the revision with the one read plus one, and read back. That a change
+in between is detected was tested with a second write between the read and the
+write (on a habit's pauses, which use the same code). A device that has not
+synced its change does not show in the check (inferred). Creating a list that
+does not exist is not offered: untested, and a false "not found" would replace
+every entry with one.
+
+### Calendar sync
+
+| Finding | Behavior in 1.10.0 | Level |
+|---|---|---|
+| A changed day, clock time, title or estimate on a task with `calId` jumped back at the next sync, one-way and two-way | `update_task` makes the change and warns; no extra call | read |
+| A deleted task with `calId` leaves the event in the external calendar | `delete_task` warns | read |
+| `/addEvent` reaches the external calendar only through a syncing client with two-way sync; two open clients gave a duplicate | stated in the description | read, the duplicate once |

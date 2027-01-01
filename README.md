@@ -4,7 +4,7 @@
 
 An MCP ([Model Context Protocol](https://modelcontextprotocol.io)) server for
 [Amazing Marvin](https://amazingmarvin.com) with **complete coverage of the
-public API**: 50 tools over the 38 endpoints on Marvin's
+public API**: 60 tools over the 38 endpoints on Marvin's
 [API endpoints page](https://help.amazingmarvin.com/amazing-marvin/api-endpoints)
 (read 2026-10-12; all but two, see below), a global rate
 limiter that respects Marvin's documented limits, least-privilege token
@@ -25,20 +25,22 @@ which may be useful even if you never run this server.
 > you through setup and troubleshooting far faster than I can. Provided
 > as-is, without guarantees — it's MIT, fork freely.
 
-## Tools (50)
+## Tools (60)
 
 | Group | Tools |
 |---|---|
-| Core | `test_connection`, `create_task`, `mark_done`, `mark_project_done`, `unmark_done`, `update_task`, `set_priority`, `delete_task` |
+| Core | `test_connection`, `create_task`, `create_tasks`, `mark_done`, `mark_project_done`, `unmark_done`, `update_task`, `set_priority`, `delete_task` |
 | Reading | `get_today_items`, `get_due_items`, `get_done_items`, `get_children`, `get_categories` |
 | Recurring tasks | `create_recurring_task`, `update_recurring_task` |
 | Notebooks | `get_notebooks`, `get_notebook`, `search_notebooks`, `create_notebook`, `update_notebook`, `delete_notebook`, `create_notebook_page`, `update_notebook_page`, `delete_notebook_page` |
-| Structure | `create_category_or_project`, `update_category_or_project`, `convert_category_or_project` (experimental) |
-| Habits | `list_habits`, `get_habit`, `record_habit` |
+| Structure | `create_category_or_project`, `update_category_or_project`, `convert_category_or_project` (experimental), `set_mip`, `get_labels`, `create_label` |
+| Habits | `list_habits`, `get_habit`, `create_habit`, `pause_habit`, `record_habit` |
+| Goals | `get_goals`, `save_goal`, `link_to_goal` |
+| Helper note | `get_helper_note`, `set_helper_note` |
 | Time blocks | `get_today_time_blocks`, `create_time_block` (experimental) |
 | Time tracking | `get_tracked_item`, `start_tracking`, `stop_tracking`, `get_time_tracks` |
 | Kudos/rewards | `get_kudos`, `claim_reward_points`, `unclaim_reward_points`, `spend_reward_points`, `reset_reward_points` |
-| Misc | `get_labels`, `get_goals`, `get_reminders`, `set_reminder`, `delete_reminder`, `create_event` (experimental), `get_account_info`, `get_rate_limit_status`, `list_capabilities` |
+| Misc | `get_reminders`, `set_reminder`, `delete_reminder`, `create_event` (experimental), `get_features`, `get_account_info`, `get_rate_limit_status`, `list_capabilities` |
 
 ### Capability overview
 
@@ -55,16 +57,18 @@ silently truncates longer text since v2.1.280.
 
 | Area | Can via MCP | Cannot via MCP (done in the app) |
 |---|---|---|
-| Tasks | create/update/complete/delete, priority and frog 1–4, size, subtasks, a time of day and own reminders in the app's form, day, deadline, labels, estimate, note, sections, planned week/month, review date, backburner, orbit, snooze, time block; complete a project with its open tasks (two steps); read today's, due and done, filtered as the app shows them | startDate at creation (update_task afterwards); fixing occurrences that already exist; reopening a completed project |
+| Tasks | create/update/complete/delete, up to 20 at a time without duplicates on a retry, priority and frog 1–4, size, subtasks, a time of day and own reminders in the app's form, day, deadline, labels, estimate, note, sections, planned week/month, review date, backburner, orbit, snooze, time block; complete a project with its open tasks (two steps); read today's, due and done, filtered as the app shows them | startDate at creation (update_task afterwards); fixing occurrences that already exist; reopening a completed project |
 | Recurring tasks | create all eleven types (custom only as an RRULE string), change rule/window/place/properties, clean up occurrences that no longer fit (list, confirm; edited and time-tracked ones are kept, their reminders removed) | a reminder on a recurring task (app: the Reminders chip on an occurrence, tab Every ...), frog on recurring tasks, recurring projects, custom rules in words |
 | Notebooks | list, read, search, create, rename, sections, pages: create/edit/move/delete, delete a notebook in two steps | undo (no trash via the API) |
-| Structure | the hierarchy, children, create/update/convert categories and projects, labels on both, color, icon, note; read labels and goals with tracker progress | creating/editing labels, goals, smart lists, strategies |
-| Habits | list, tracking record, record/undo; habit tasks are recorded on mark_done and undone on unmark_done | creating/editing habits |
+| Structure | the hierarchy, children, create/update/convert categories and projects, labels on both, color, icon, note; read and create labels; mark Most Important Projects | renaming, recoloring, grouping or deleting labels; the first label and the first Most Important Project in an account; smart lists |
+| Goals | read with tracker progress; create goals and dreams, change title, reasons, deadline, finish line and state; link tasks, projects and categories | milestones, sections, check-ins, a dream's year and group, deleting a goal; linking habits and trackers |
+| Habits | list with mode and pause, tracking record, record/undo, create (track, build, quit), pause and resume; habit tasks are recorded on mark_done and undone on unmark_done | editing or deleting a habit, cutting down to a limit, quarterly and yearly habits, reminders |
+| Helper note | read, write, replace and remove the AI helper note at the top of a day (today to 6 days ahead) | the user's own Day Notes |
 | Time | today's time blocks with mapping, create a block, time tracking start/stop/history | the smart-time-block mapping on a block |
 | Rewards | kudos, award/undo/spend/reset reward points | undoing a MANUAL award; reading or buying in the app's Reward Shop (no list endpoint) |
 | Reminders | own reminders on a task (list + server entry), standalone, delete; time of day via update_task | — |
 | Calendar | create an event (experimental) | reading/editing events |
-| Account | test, account info, call budget, capability overview | — |
+| Account | test, account info, call budget, capability overview, which features are on and the rollover settings | turning features on or off |
 
 Deliberately **not** included: Smart List / task-picking logic (Marvin's own
 Spotlight does the picking; the server gives your assistant hands, not
@@ -78,6 +82,15 @@ Every tool carries [MCP tool annotations](https://modelcontextprotocol.io/specif
 capable clients can treat `delete_task` and `reset_reward_points` with the
 respect they deserve.
 
+### Shorter read responses (since 1.10.0)
+
+`get_today_items`, `get_due_items`, `get_done_items`, `get_children`,
+`get_categories`, `list_habits`, `get_habit`, `get_goals` and `get_reminders`
+leave out empty values and fields that only Marvin's own clients use. A
+missing field is empty, 0 or false. Pass `raw=true` for Marvin's full
+response, as before 1.10.0. Which fields are left out, and why, is in
+[docs/field-reconciliation.md](docs/field-reconciliation.md).
+
 ## Getting your Marvin tokens
 
 Both tokens live in Amazing Marvin under **Settings → API**
@@ -90,7 +103,11 @@ Both tokens live in Amazing Marvin under **Settings → API**
 - **Full Access Token** (`MARVIN_FULL_ACCESS_TOKEN`, optional but
   recommended) — required by all `/doc*`-based tools: `update_task`,
   `set_priority`, `unmark_done`, `delete_task`, category creation, time
-  blocks, `list_habits`, reminders, `reset_reward_points`.
+  blocks, `list_habits`, reminders, `reset_reward_points`, and since 1.10.0
+  `create_label`, `set_mip`, `create_habit`, `pause_habit`, `save_goal`,
+  `link_to_goal`, `get_helper_note`, `set_helper_note` and `get_features`.
+  Without it those tools return an error that names the token; the checks
+  and warnings that need it are skipped or reduced to a note.
 
 Treat them like passwords; see [SECURITY.md](SECURITY.md).
 
@@ -158,7 +175,7 @@ docker run -d -p 8787:8787 -v marvin-mcp-data:/data \
   -e MCP_AUTH_TOKEN_FILE=/run/secrets/mcp_auth_token \
   -e MARVIN_API_TOKEN_FILE=/run/secrets/marvin_api_token \
   -v /path/to/secrets:/run/secrets:ro \
-  ghcr.io/andreasd083/amazing-marvin-complete-mcp:1.9.0
+  ghcr.io/andreasd083/amazing-marvin-complete-mcp:1.10.0
 ```
 
 Tags: the full version, `major.minor` and `latest`. The container refuses to
@@ -177,20 +194,29 @@ most containers).
 Marvin's documented limits — no bursts faster than one request every 3
 seconds, bulk creation at one per second, 1440 calls/day — are enforced by a
 single process-global queue shared by all tools and sessions, with margin:
-only creating calls (`/addTask`, `/addProject`, `/addEvent`, `/doc/create`)
-use 1.1 s; everything else (reads, updates, `/markDone`, deletions) waits
-3.1 s. The spacing is set by the kind of the call about to be made. After a
+only creating calls (`/addTask`, `/addProject`, `/addEvent`) use 1.1 s;
+everything else (reads, `/doc/create` since 1.10.0, updates, `/markDone`,
+deletions) waits 3.1 s. The spacing is set by the kind of the call about to be made. After a
 429 all calls pause 60 s (or Retry-After). The daily counter and the time of
 the last call persist across restarts (`STATE_DIR`) and the counter rolls
 over at midnight in the configured timezone. `get_rate_limit_status` shows
-today's usage and how long ago the last call went out. Multi-step tools
-(chains) retry a step once after a 500 or 429 and report which steps were
-done if they still fail.
+today's usage and how long ago the last call went out.
+
+**Retries** (since 1.10.0, one rule in `marvin_mcp/retry.py`): reads and
+writes that are safe to repeat get up to two new attempts after a 500 or 503.
+`/doc/create` and `/markDone` are repeated only when reading the document
+back shows that the first attempt did not go through. `/addTask`,
+`/addProject`, `/addEvent`, habit recordings, points and time tracking are
+never repeated after a 500; the error then carries `write_outcome: "unknown"`.
+The exception is `create_tasks`, whose rows have ids of their own. One 429
+pause per tool call is waited out for reads and safe writes, so a call can
+take up to about two minutes; an MCP client with a shorter timeout gives up
+first. Multi-step tools report which steps were done if they still fail.
 
 ## Marvin API quirks & findings
 
 Everything below was verified against the live API (2026-08-19 through
-2026-10-12). This is the half of the repo you can use without running it.
+2027-01-01). This is the half of the repo you can use without running it.
 
 **Habits**
 - Non-raw `GET /habits` does **not** read your habit documents. It reads a
@@ -244,13 +270,12 @@ Everything below was verified against the live API (2026-08-19 through
   through the API cannot create duplicates. The instances are generated by
   the Marvin *client*, so today's recurring tasks can be missing from
   `/todayItems` until the app has been running.
-- `/doc/update` can sporadically return a transient 500; the write is
-  atomic (no partial state) — just retry. Project renames, moves, label
+- `/doc/update` and the read endpoints can sporadically return a transient
+  500 or 503; the write is atomic (no partial state), and since 1.10.0 the
+  server retries by itself. Project renames, moves, label
   changes etc. all work through it.
-- `/doc/update` returns **500 instead of 404** for documents that do not
-  exist (deleted or never created; live-tested 2026-08-29) — a *permanent*
-  500 therefore means "wrong/dead ID", not a server error or a corrupted
-  document.
+- `/doc/update` returns **404 "Item not found"** for documents that do not
+  exist (read 2026-12-31). On 2026-08-29 the answer was a 500.
 - `startDate`/`endDate` are ignored by `/addTask` and `/addProject`
   (live-tested 2026-08-29) — they can only be set afterwards via
   `/doc/update` (the update tools). `/addProject` also ignores
@@ -295,8 +320,9 @@ Everything below was verified against the live API (2026-08-19 through
   dead parentId/labelIds and unknown fields are stored verbatim via
   `/doc/update` (and almost everything via `/addTask`). The tools therefore
   validate dates (strict YYYY-MM-DD, year 2000-2100), titles and numeric
-  ranges client-side; references are not validated (orphan risk documented
-  in the descriptions).
+  ranges client-side. Since 1.10.0 they also check that the parent and the
+  labels exist, and reject the write otherwise (ids are cached for an hour;
+  a read error lets the write through with a note).
 - `/doc/delete` responded 200 even for IDs that never existed or were
   already deleted (live-tested 2026-08-29). **On 2026-12-02 it answered 404
   "Item not found"** for an ID that never existed (one measurement), so it
@@ -392,7 +418,7 @@ Everything below was verified against the live API (2026-08-19 through
   `/doc?id=<trackerId>` and its `history` is a flat list `[t0, v0, t1, v1,
   ...]`, one pair per check-in. `get_goals` shows the latest pair (one call
   per tracker, at most 10). Tasks created through the API get no `g_in_`
-  goal link (verified 2026-12-01).
+  goal link by themselves (verified 2026-12-01); `link_to_goal` writes it.
 
 **Reward points & kudos**
 - Kudos (XP/level, read via `/kudos`) and reward points
@@ -447,7 +473,13 @@ Everything below was verified against the live API (2026-08-19 through
   2026-09-02) and `duration` (verified 2026-09-13; the app shows the
   tracked time under Completed Today when Time Tracking is on).
 - Calendar events created via `/addEvent` sync onwards only while the
-  Marvin app is running somewhere (client-side calendar sync).
+  Marvin app is running somewhere (client-side calendar sync), and only with
+  two-way sync. Two open clients once gave a duplicate (2026-12-31).
+- A task linked to a calendar carries `calId`. A day, clock time, title or
+  estimate changed through the API jumped back at the next sync, with one-way
+  and two-way sync (2026-12-31), and deleting such a task through the API
+  left the event in the external calendar. `update_task` and `delete_task`
+  warn; the calendar fields are never written.
 
 **UI behavior of API-set fields (verified in the app, 2026-08-29)**
 - Toggling a strategy requires an app restart before its fields render —
@@ -553,15 +585,58 @@ Everything below was verified against the live API (2026-08-19 through
 - `/markDone` sets no `workedOnAt` and stamps no `fieldUpdates`; on a task
   without a day it sets `day` to today, also unstamped.
 - `GET /doc` on a deleted document answers 200 with
-  `{"error":"not_found","reason":"deleted"}`; `/doc/update` on it gives 500.
+  `{"error":"not_found","reason":"deleted"}`; `/doc/update` on it gives 404.
 - `/addTask` drops `taskSize` (XS–XL = 1–5); it is written afterwards with
   `/doc/update`.
 
+**Shared lists, habits, goals and the helper note** (read 2027-01-01, app 1.73)
+- The labels (`strategySettings.labels`) and the Most Important Projects
+  (`MIP`) are one list each in one ProfileItems document, so every write
+  replaces the whole list and the API has no conditional write.
+  `create_label` and `set_mip` read right before, write, compare the revision
+  and read back; a change made at the same time is reported in `warnings`
+  with the list as it was. A device that has not synced its own change yet
+  does not show there. The tools never create these documents.
+- Writing the value a document already has does not raise its revision.
+- A deleted project stays in `MIP`; `get_categories(include_mip=true)` shows
+  it as `deleted` and `set_mip` removes it.
+- A habit's mode is `habitMode` (`track`, `build`, `reduce`; quitting is
+  `reduce` with target 0), and its pauses are the list `habitPauses`
+  (`from`, `until`, `reason`).
+- A dream is a goal with status `backburner`. A link to a goal is
+  `g_in_<goalId>` and `g_sec_<goalId>` on the task, project or category.
+- The helper note is ProfileItems `aiDayNote.<mon...sun>`, one document per
+  weekday with the date inside.
+- `/addTask` accepts an `_id`. Sent again with the same id it changes nothing
+  and answers with the existing task and `alreadyExisted: true`, which is how
+  `create_tasks` can be repeated without duplicates.
+- A feature's state is ProfileItems `strategies.<name>` (true/false); the
+  document exists only once the feature has been set. The phone app can have
+  a state of its own, which is not read.
+
 **Rate limits**
 - Getting started says "No bursts faster than 1 request every 3 seconds".
-  The limiter spaces creates (`/addTask`, `/addProject`, `/addEvent`,
-  `/doc/create`) 1.1 s and everything else 3.1 s, keyed on the *upcoming*
-  call's kind.
+  The limiter spaces creates (`/addTask`, `/addProject`, `/addEvent`) 1.1 s
+  and everything else 3.1 s, keyed on the *upcoming* call's kind.
+  `/doc/create` at 1.1 s once gave six 500s and a 429 within 8 s
+  (2026-12-31); since 1.10.0 it waits 3.1 s.
+
+## Marvin's own MCP server
+
+Since version 1.73 Amazing Marvin has an MCP server of its own, in beta. It is
+turned on in the app under Features → AI Assistants and hosted by Marvin, so
+there is nothing to install: you sign in from the AI client, without API
+tokens. Start with its help page:
+[Does Marvin have an MCP server?](https://help.amazingmarvin.com/amazing-marvin/does-marvin-have-an-mcp-server)
+(read 2027-01-01).
+
+The two can be used side by side and overlap for everyday planning. As read on
+2027-01-01, Marvin's own has things this server lacks, such as an overview of
+the account, free time in the calendar, reordering lists, turning features on
+and off, and a guide to the app. This server has tools for deleting, time
+tracking, reward points, recording and pausing habits, and undoing a
+completion, runs on your own machine with your own tokens, and keeps the calls
+within Marvin's API limits.
 
 ## How this differs from existing alternatives
 
@@ -608,7 +683,7 @@ materially shaped it:
   confirmed, partly refuted — see the `#Category` finding), and the idea of
   MCP tool annotations.
 
-Built with [Claude Code](https://claude.com/claude-code) (Claude Fable 5, Fable 5.1 and Opus 5.5).
+Built with [Claude Code](https://claude.com/claude-code) (Claude Fable 5, Fable 5.1, Opus 5.5 and Opus 5.6).
 
 ## License
 
